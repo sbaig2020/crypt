@@ -121,7 +121,7 @@ def leakage(pool):
     lengths = list(range(0, 29)) + list(range(29, 93, 4)) + [100, 150, 200, 400, 800, 1600, 3200]
     res = dict(pool.map(lambda_sizes_wrap, [(l, samples) for l in lengths]))
     out = {}
-    for name, ls in {"short(need<=min)": range(0, 29),
+    for name, ls in {"short(need<=min)": range(0, 28),  # need = 5 + len <= 32
                      "mid(min<need<=max)": range(29, 93, 4),
                      "all": lengths}.items():
         ls = list(ls)

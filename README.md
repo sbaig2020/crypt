@@ -60,9 +60,9 @@ word, so even a one-word message is a long text. Measured for the message `apple
 | unsigned | 56 + 1568 + 16 = 1640 (+ 5 inner header) | 1672..1736 | about 2600..2700 |
 | signed   | 1640 + 4778 (flag, fp, 2 signatures, length) | 6504 (fixed) | about 10100 |
 
-For a signed message the padded inner size is `padme(4783 + len)`, which has 256-byte
+For a signed message the padded inner size is `padme(4778 + len)`, which has 256-byte
 granularity at that size, so the default 32..96 range no longer hides the length of short
-messages inside a 256-byte step (messages up to about 80 bytes all give the same size).
+messages inside a 256-byte step (messages up to 86 bytes all give the same size, 6504 bytes).
 
 ## Design
 
@@ -144,7 +144,7 @@ len (4, big-endian) || message || random padding`; the flag is 0 (unsigned) or 1
   need <= max_len` the distribution depends on the length (the size is never below its
   Padme bucket). Messages with `need > max_len` leak exactly their Padme bucket (overhead up
   to about 12%). Signed messages have a 4778-byte header, so with the defaults all of them
-  that are up to about 80 bytes long give the same size (see Size above).
+  that are up to 86 bytes long give the same size (see Size above).
 - Tamper-evident: any change to a word or punctuation mark (content words, function
   words, the ephemeral key) is rejected. Usually the codec's keyless 32-bit check
   fires first; an attacker who recomputes that check (it is public) is still
