@@ -1,6 +1,6 @@
 """Heavy evaluation for the paper: scaling, length leakage, output statistics.
 
-Run on a machine with several cores:  python eval/heavy.py [--quick]
+Run on a machine with several cores:  python eval/heavy.py [--quick]  (--quick: fewer samples, still runs the 1 MiB rows)
 Writes eval/results/heavy.json and prints a summary.
 """
 import collections
@@ -16,12 +16,15 @@ from multiprocessing import Pool
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import crypto_engine as ce  # noqa: E402
 import linguistic_codec as lc  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ed448, mldsa, mlkem, x448  # noqa: E402
+from tests.bench import pq_baseline, rsa_baseline  # noqa: E402
 
 QUICK = "--quick" in sys.argv
 WORD = re.compile(r"[A-Za-z]+")
-_PRIV = X25519PrivateKey.generate()
-_PUB = _PRIV.public_key()
+_PRIV = ce.EncPrivate(x448.X448PrivateKey.generate(), mlkem.MLKEM1024PrivateKey.generate())
+_PUB = _PRIV.public()
+_SIGN = ce.SignPrivate(ed448.Ed448PrivateKey.generate(), mldsa.MLDSA87PrivateKey.generate())
+_VERIFY = _SIGN.public()
 
 
 def _timed(f, *a):
@@ -31,25 +34,35 @@ def _timed(f, *a):
 
 
 def scaling():
+    """Unsigned and signed rows: blob size, words, and timings of every stage."""
     rows = []
-    for n in [0, 1_000, 10_000, 100_000, 1 << 20]:
-        reps = 2 if n >= 100_000 else 5
-        msg = os.urandom(n)
-        enc_t, dec_t, cd_e, cd_d = [], [], [], []
-        for _ in range(reps):
-            blob, t1 = _timed(ce.encrypt, _PUB, msg)
-            text, t2 = _timed(lc.encode, blob)
-            back, t3 = _timed(lc.decode, text)
-            pt, t4 = _timed(ce.decrypt, _PRIV, back)
-            assert pt == msg
-            enc_t.append(t1); cd_e.append(t2); cd_d.append(t3); dec_t.append(t4)
-        words = len(WORD.findall(text))
-        rows.append(dict(bytes=n, blob=len(blob), words=words, chars=len(text),
-                         bits_per_word=8 * len(blob) / words, chars_per_byte=len(text) / max(n, 1),
-                         encrypt_s=statistics.median(enc_t), encode_s=statistics.median(cd_e),
-                         decode_s=statistics.median(cd_d), decrypt_s=statistics.median(dec_t)))
-        print(rows[-1], flush=True)
+    for signed in (False, True):
+        signer, ver = (_SIGN, _VERIFY) if signed else (None, None)
+        for n in [0, 1_000, 10_000, 100_000, 1 << 20]:
+            reps = 2 if n >= 100_000 else 5
+            msg = os.urandom(n)
+            enc_t, dec_t, cd_e, cd_d = [], [], [], []
+            for _ in range(reps):
+                blob, t1 = _timed(lambda: ce.encrypt(_PUB, msg, signer=signer))
+                text, t2 = _timed(lc.encode, blob)
+                back, t3 = _timed(lc.decode, text)
+                res, t4 = _timed(ce.decrypt, _PRIV, back, ver)
+                assert res.message == msg and res.verified == signed
+                enc_t.append(t1); cd_e.append(t2); cd_d.append(t3); dec_t.append(t4)
+            words = len(WORD.findall(text))
+            rows.append(dict(signed=signed, bytes=n, blob=len(blob), words=words, chars=len(text),
+                             bits_per_word=8 * len(blob) / words, chars_per_byte=len(text) / max(n, 1),
+                             encrypt_s=statistics.median(enc_t), encode_s=statistics.median(cd_e),
+                             decode_s=statistics.median(cd_d), decrypt_s=statistics.median(dec_t)))
+            print(rows[-1], flush=True)
     return rows
+
+
+def baseline():
+    """v2 vs RSA-OAEP-3072 on a 32-byte payload: keygen, encrypt, decrypt, size."""
+    res = dict(v2=pq_baseline(), rsa_oaep_3072=rsa_baseline())
+    print(res, flush=True)
+    return res
 
 
 def _sizes(args):
@@ -185,6 +198,7 @@ def fuzz(pool):
 if __name__ == "__main__":
     results = {"cpu_count": os.cpu_count(), "python": sys.version.split()[0], "quick": QUICK}
     results["scaling"] = scaling()
+    results["baseline_vs_rsa"] = baseline()
     with Pool() as pool:
         results["leakage"] = leakage(pool)
         results["output_stats"] = output_stats(pool)

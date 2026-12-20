@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CLI: keygen / encrypt / decrypt.  Ciphertext is English sentences."""
 import argparse
+import getpass
 import os
 import sys
 
@@ -33,41 +34,80 @@ def _read_input(args, limit) -> str:
         raise ce.CryptoError("input is not valid UTF-8") from None
 
 
+def _passphrase(prompt, confirm=False):
+    """LINGCRYPT_PASSPHRASE, else a hidden prompt (only if a terminal is attached; stdin may carry the message)."""
+    env = os.environ.get("LINGCRYPT_PASSPHRASE")
+    if env:
+        return env.encode("utf-8")
+    if not (sys.stdin.isatty() or sys.stderr.isatty()):
+        raise ce.CryptoError("passphrase needed: set LINGCRYPT_PASSPHRASE (no terminal to prompt on)")
+    try:
+        pw = getpass.getpass(prompt)
+        if confirm and getpass.getpass("Repeat passphrase: ") != pw:
+            raise ce.CryptoError("passphrases do not match")
+    except EOFError:
+        raise ce.CryptoError("passphrase needed: set LINGCRYPT_PASSPHRASE") from None
+    if not pw:
+        raise ce.CryptoError("empty passphrase")
+    return pw.encode("utf-8")
+
+
+def _load_private(loader, path):
+    env = os.environ.get("LINGCRYPT_PASSPHRASE")
+    try:
+        return loader(path, env.encode("utf-8") if env else None)
+    except ce.PassphraseRequired:
+        return loader(path, _passphrase(f"Passphrase for {path}: "))
+
+
 def cmd_keygen(a):
-    priv, pub = os.path.join(a.out_dir, "private.pem"), os.path.join(a.out_dir, "public.pem")
+    name = "sign_" if a.sign else ""
+    priv, pub = os.path.join(a.out_dir, name + "private.pem"), os.path.join(a.out_dir, name + "public.pem")
+    pw = _passphrase("New passphrase: ", confirm=True) if a.passphrase else None
     os.makedirs(a.out_dir, exist_ok=True)
-    ce.generate_keypair(priv, pub, a.force)
-    print(f"wrote {pub}\nwrote {priv}  (keep this secret)")
+    gen = ce.generate_sign_keypair if a.sign else ce.generate_keypair
+    fp = gen(priv, pub, a.force, pw)
+    print(f"wrote {pub}\nwrote {priv}  (keep this secret)\nfingerprint: {ce.fp_str(fp)}")
 
 
 def cmd_encrypt(a):
     msg = _read_input(a, MAX_INPUT).encode("utf-8")
-    blob = ce.encrypt(ce.load_public_key(a.pub), msg, a.min_len, a.max_len)
-    print(encode(blob))
+    pub = ce.load_public_key(a.pub)
+    signer = _load_private(ce.load_sign_private_key, a.sign_key) if a.sign_key else None
+    print(encode(ce.encrypt(pub, msg, a.min_len, a.max_len, signer)))
 
 
 def cmd_decrypt(a):
-    priv = ce.load_private_key(a.priv)  # fail on a bad key before touching the text
+    priv = _load_private(ce.load_private_key, a.priv)  # fail on a bad key before touching the text
+    verify = ce.load_sign_public_key(a.verify) if a.verify else None
     try:
         blob = decode(_read_input(a, MAX_TEXT))
     except CodecError as e:
         raise ce.CryptoError(f"ciphertext text is malformed or was altered: {e}") from e
+    res = ce.decrypt(priv, blob, verify)
     try:
-        text = ce.decrypt(priv, blob).decode("utf-8")
+        text = res.message.decode("utf-8")
     except UnicodeDecodeError:
         raise ce.CryptoError("decrypted data is not valid UTF-8") from None
+    if res.verified:
+        print(f"verified sender {ce.fp_str(res.signer_fp)}", file=sys.stderr)
+    elif res.signer_fp is not None:
+        print(f"warning: message claims signer {ce.fp_str(res.signer_fp)}; signature NOT checked, sender unknown (use --verify)", file=sys.stderr)
     sys.stdout.buffer.write(text.encode("utf-8"))  # bytes: independent of the stdout encoding
     if sys.stdout.isatty() and not text.endswith("\n"):
         sys.stdout.buffer.write(b"\n")
 
 
 def build_parser():
-    p = _Parser(description="Asymmetric linguistic encryption (X25519 + ChaCha20-Poly1305).")
+    p = _Parser(description="Asymmetric linguistic encryption (hybrid X448 + ML-KEM-1024, ChaCha20-Poly1305, optional Ed448 + ML-DSA-87 signatures).")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    k = sub.add_parser("keygen", help="generate public.pem / private.pem")
+    k = sub.add_parser("keygen", help="generate public.pem / private.pem (or sign_* with --sign)")
     k.add_argument("--out-dir", default=".")
     k.add_argument("--force", action="store_true", help="overwrite existing keys")
+    k.add_argument("--sign", action="store_true", help="generate a signing keypair (sign_public.pem / sign_private.pem)")
+    k.add_argument("--passphrase", action="store_true",
+                   help="encrypt the private key (prompts twice, or reads LINGCRYPT_PASSPHRASE)")
     k.set_defaults(fn=cmd_keygen)
 
     def io(sp):
@@ -81,11 +121,13 @@ def build_parser():
                    help="min padded payload bytes (default %(default)s)")
     e.add_argument("--max-len", type=int, default=ce.DEFAULT_MAX_LEN,
                    help="max padded payload bytes (default %(default)s)")
+    e.add_argument("--sign-key", help="sign the message with this sign_private.pem")
     io(e)
     e.set_defaults(fn=cmd_encrypt)
 
     d = sub.add_parser("decrypt", help="decrypt English sentences back to text")
     d.add_argument("--priv", default="private.pem")
+    d.add_argument("--verify", help="require a valid signature from this sign_public.pem")
     io(d)
     d.set_defaults(fn=cmd_decrypt)
     return p
