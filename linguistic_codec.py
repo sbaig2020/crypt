@@ -1,18 +1,26 @@
 """Lossless bytes <-> English sentences codec.
 
-Bit stream layout:  data bits | '1' | zeros up to the end of the last sentence.
-The single '1' is a marker: the decoder takes the last '1' in the stream, so
-there is no length header (a header would make the first words near-constant).
-The stream is poured into grammar-template slots.  Every slot holds a word
-from a fixed-size (power of two) category list, so a word is exactly k bits.
-Template choice is random and purely cosmetic: each template has a unique
-skeleton (function words + slot categories), so the decoder recovers the
-template from the surface text and never needs it as data.
+Bit stream layout:  data bits (8n) | check bits, poured into grammar-template slots.
+The check is the first bits of SHAKE-256("linguistic-codec-v2" || data), so the
+slack after the data is pseudorandom, not zeros (zeros would make index-0 words a
+frequency fingerprint at the end of every message).  There is no length header (a
+header would make the first words near-constant): the decoder instead tries every
+byte count n' whose slack s = T - 8n' (T = total slot bits) satisfies
+CHECK_BITS <= s < CHECK_BITS + capacity(last sentence), and accepts the unique n'
+whose tail equals the first s bits of the hash.  Zero matches -> CodecError, more
+than one -> CodecError("ambiguous"); the encoder redraws templates until exactly
+one candidate (its own) passes, so encode output always decodes uniquely.
+Every slot holds a word from a fixed-size (power of two) category list, so a word
+is exactly k bits.  Template choice is random and purely cosmetic: each template
+has a unique skeleton (function words + slot categories), so the decoder recovers
+the template from the surface text and never needs it as data.
 
 bytes -> text is injective (lossless).  text -> bytes is many-to-one only over
-case, whitespace and the cosmetic template choice; the encoder emits the
-fewest sentences that hold the marker, and the decoder rejects any other count.
+case, whitespace and the cosmetic template choice.  The check needs no key, so an
+observer who knows the scheme can recompute it: this removes the frequency
+fingerprint and gives integrity against accidents, nothing more.
 """
+import hashlib
 import re
 import secrets
 
@@ -23,6 +31,8 @@ class CodecError(ValueError):
 
 _LITERALS = {"the", "every", "one", "our", "when", "and", "while"}
 _PUNCT = {",", ".", "!", "?"}
+CHECK_BITS = 32
+_DOMAIN = b"linguistic-codec-v2"
 # Largest input: 1 MiB message + 4-byte header, Padme growth (<= 12.5%), 48 bytes of ECIES overhead.
 MAX_BYTES = (1 << 20) + (1 << 17) + 4096
 
@@ -187,6 +197,26 @@ def _render(toks):
     return s[0].upper() + s[1:]
 
 
+def _tag(data, nbits):
+    """First nbits bits of the hash check for data, as a bit string."""
+    n = -(-nbits // 8)
+    h = hashlib.shake_256(_DOMAIN + data).digest(n)
+    return format(int.from_bytes(h, "big"), f"0{8 * n}b")[:nbits] if n else ""
+
+
+def _passing(bits, cap_last):
+    """All byte strings data' whose check matches the tail of bits (len T, last sentence capacity cap_last).
+    Shared by encode and decode so they cannot disagree."""
+    T = len(bits)
+    hi = CHECK_BITS + cap_last
+    lo_n = max(0, (T - hi) // 8 + 1)
+    hi_n = min((T - CHECK_BITS) // 8, MAX_BYTES)
+    if hi_n < lo_n:
+        return []
+    raw = int(bits + "0" * (-T % 8), 2).to_bytes((T + 7) // 8, "big")  # converted once, sliced per candidate
+    return [d for d in (raw[:n] for n in range(lo_n, hi_n + 1)) if bits[8 * len(d):] == _tag(d, T - 8 * len(d))]
+
+
 def encode(data) -> str:
     """bytes -> English sentences."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -195,21 +225,23 @@ def encode(data) -> str:
     n = len(data)
     if n > MAX_BYTES:
         raise CodecError("input too large")
-    nbits = 8 * n + 1
-    # trailing zeros absorb the last sentence's slack
-    bits = (format(int.from_bytes(data, "big"), f"0{8 * n}b") if n else "") + "1" + "0" * _MAXCAP
-    pos, out = 0, []
-    while pos < nbits:
-        toks = []
-        for kind, val in secrets.choice(_TEMPLATES):
-            if kind == "lit":
-                toks.append(val)
-                continue
-            k = _BITS[val]
-            toks.append(_CATS[val][int(bits[pos:pos + k], 2)])
-            pos += k
-        out.append(_render(toks))
-    return " ".join(out)
+    target = 8 * n + CHECK_BITS
+    bits = (format(int.from_bytes(data, "big"), f"0{8 * n}b") if n else "") + _tag(data, CHECK_BITS + _MAXCAP)
+    while True:
+        pos, out, cap = 0, [], 0
+        while pos < target or not out:
+            toks, cap = [], 0
+            for kind, val in secrets.choice(_TEMPLATES):
+                if kind == "lit":
+                    toks.append(val)
+                    continue
+                k = _BITS[val]
+                toks.append(_CATS[val][int(bits[pos:pos + k], 2)])
+                pos += k
+                cap += k
+            out.append(_render(toks))
+        if len(_passing(bits[:pos], cap)) == 1:  # else another n' also passes (~2^-CHECK_BITS): redraw
+            return " ".join(out)
 
 
 def _classify(tok):
@@ -226,6 +258,7 @@ def decode(text: str) -> bytes:
         raise TypeError(f"decode() needs str, not {type(text).__name__}")
     if len(text) > 32 * MAX_BYTES:
         raise CodecError("text too large")
+    text = text.removeprefix("\ufeff")  # BOM added by some editors
     toks = [t.lower() for t in _TOKEN.findall(text)]
     if not toks:
         raise CodecError("empty ciphertext text")
@@ -244,10 +277,9 @@ def decode(text: str) -> bytes:
         sent = []
     if sent:
         raise CodecError("incomplete final sentence")
-    bits = "".join(parts)
-    m = bits.rfind("1")  # marker
-    if m < 0 or m % 8:
-        raise CodecError("missing or misaligned end marker")
-    if len(bits) - 1 - m >= last_cap:
-        raise CodecError("non-canonical trailing data")
-    return int(bits[:m], 2).to_bytes(m // 8, "big") if m else b""
+    found = _passing("".join(parts), last_cap)
+    if not found:
+        raise CodecError("integrity check failed / not a valid encoding")
+    if len(found) > 1:
+        raise CodecError("ambiguous encoding")
+    return found[0]
