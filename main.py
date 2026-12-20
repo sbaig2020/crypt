@@ -4,6 +4,7 @@ import argparse
 import getpass
 import os
 import sys
+import unicodedata
 
 import crypto_engine as ce
 from linguistic_codec import MAX_BYTES, CodecError, decode, encode
@@ -34,11 +35,15 @@ def _read_input(args, limit) -> str:
         raise ce.CryptoError("input is not valid UTF-8") from None
 
 
+def _pw(s):
+    return unicodedata.normalize("NFKC", s).encode("utf-8")  # same bytes for the same typed passphrase on any OS
+
+
 def _passphrase(prompt, confirm=False):
     """LINGCRYPT_PASSPHRASE, else a hidden prompt (only if a terminal is attached; stdin may carry the message)."""
     env = os.environ.get("LINGCRYPT_PASSPHRASE")
     if env:
-        return env.encode("utf-8")
+        return _pw(env)
     if not (sys.stdin.isatty() or sys.stderr.isatty()):
         raise ce.CryptoError("passphrase needed: set LINGCRYPT_PASSPHRASE (no terminal to prompt on)")
     try:
@@ -49,13 +54,13 @@ def _passphrase(prompt, confirm=False):
         raise ce.CryptoError("passphrase needed: set LINGCRYPT_PASSPHRASE") from None
     if not pw:
         raise ce.CryptoError("empty passphrase")
-    return pw.encode("utf-8")
+    return _pw(pw)
 
 
 def _load_private(loader, path):
     env = os.environ.get("LINGCRYPT_PASSPHRASE")
     try:
-        return loader(path, env.encode("utf-8") if env else None)
+        return loader(path, _pw(env) if env else None)
     except ce.PassphraseRequired:
         return loader(path, _passphrase(f"Passphrase for {path}: "))
 

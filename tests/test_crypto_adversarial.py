@@ -367,12 +367,11 @@ class LengthParams(unittest.TestCase):
             with self.assertRaises(ce.CryptoError, msg=repr(m)):
                 ce.encrypt(PUB, m)
 
-    def test_message_ge_4gib_header_overflow(self):
-        class Big(bytes):
+    def test_lying_len_uses_real_byte_length(self):
+        class Big(bytes):  # claims 4 GiB, holds 0 bytes: the cap and header use the real byte length
             def __len__(self):
                 return 2**32
-        with self.assertRaises(ce.CryptoError):
-            ce.encrypt(PUB, Big())
+        self.assertEqual(ce.decrypt(PRIV, ce.encrypt(PUB, Big())).message, b"")
 
     def test_padding_is_random_not_zero(self):
         blob = ce.encrypt(PUB, b"", 192, 192)  # padme(192) == 192

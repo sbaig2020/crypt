@@ -80,10 +80,19 @@ def fp_str(fp: bytes) -> str:
 
 # ---- key bundles: two keys each; a file holds both as concatenated PEM blocks ----
 
+def _check_fields(obj, *types):
+    for v, t in zip((getattr(obj, f) for f in obj.__dataclass_fields__), types):
+        if not isinstance(v, t):
+            raise CryptoError(f"{type(obj).__name__} needs {', '.join(t.__name__ for t in types)}")
+
+
 @dataclass(frozen=True)
 class EncPublic:
     x: x448.X448PublicKey
     m: mlkem.MLKEM1024PublicKey
+
+    def __post_init__(self):
+        _check_fields(self, x448.X448PublicKey, mlkem.MLKEM1024PublicKey)
 
     def fingerprint(self) -> bytes:
         return _fp_of(self.x, self.m)
@@ -94,6 +103,9 @@ class EncPrivate:
     x: x448.X448PrivateKey
     m: mlkem.MLKEM1024PrivateKey
 
+    def __post_init__(self):
+        _check_fields(self, x448.X448PrivateKey, mlkem.MLKEM1024PrivateKey)
+
     def public(self) -> EncPublic:
         return EncPublic(self.x.public_key(), self.m.public_key())
 
@@ -103,6 +115,9 @@ class SignPublic:
     ed: ed448.Ed448PublicKey
     ml: mldsa.MLDSA87PublicKey
 
+    def __post_init__(self):
+        _check_fields(self, ed448.Ed448PublicKey, mldsa.MLDSA87PublicKey)
+
     def fingerprint(self) -> bytes:
         return _fp_of(self.ed, self.ml)
 
@@ -111,6 +126,9 @@ class SignPublic:
 class SignPrivate:
     ed: ed448.Ed448PrivateKey
     ml: mldsa.MLDSA87PrivateKey
+
+    def __post_init__(self):
+        _check_fields(self, ed448.Ed448PrivateKey, mldsa.MLDSA87PrivateKey)
 
     def public(self) -> SignPublic:
         return SignPublic(self.ed.public_key(), self.ml.public_key())
@@ -140,7 +158,7 @@ _WRAP_LABEL = b"LINGCRYPT ENCRYPTED PRIVATE KEY"
 _WRAP_MAGIC = b"lcpk1"
 _WRAP_HDR = len(_WRAP_MAGIC) + 16 + 3 + 12
 SCRYPT_LOG2_N, SCRYPT_R, SCRYPT_P = 17, 8, 1  # ~128 MiB, ~0.3 s; tests may lower these
-_SCRYPT_LIMITS = ((14, 20), (1, 16), (1, 4))  # accepted on load: a crafted file cannot demand huge memory/CPU
+_SCRYPT_LIMITS = ((14, 18), (1, 8), (1, 2))  # accepted on load: at most 256 MiB and 2x the default CPU work
 
 
 def _scrypt_key(passphrase, salt, log2_n, r, p):
@@ -175,7 +193,7 @@ def _unwrap_bundle(block, path, passphrase):
     try:
         key = _scrypt_key(passphrase, salt, *params)
         return ChaCha20Poly1305(key).decrypt(nonce, der[_WRAP_HDR:], hdr)
-    except (InvalidTag, ValueError, TypeError, InternalError):
+    except (InvalidTag, ValueError, TypeError, InternalError, MemoryError, OverflowError):
         raise bad from None
 
 
@@ -369,9 +387,9 @@ def encrypt(pub: EncPublic, message: bytes, min_len: int = DEFAULT_MIN_LEN,
         raise CryptoError("signer must be a signing private key bundle")
     if not isinstance(message, (bytes, bytearray, memoryview)):
         raise CryptoError("message must be bytes")
+    message = bytes(message)  # before the cap: len() of a memoryview counts items, not bytes
     if len(message) > MAX_MESSAGE:
         raise CryptoError(f"message longer than {MAX_MESSAGE} bytes")
-    message = bytes(message)
     eph = _x_generate()
     ct_x = _raw(eph.public_key())
     try:

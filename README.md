@@ -106,7 +106,7 @@ len (4, big-endian) || message || random padding`; the flag is 0 (unsigned) or 1
   `LINGCRYPT ENCRYPTED PRIVATE KEY` PEM block: DER = `"lcpk1" || salt(16) || log2_n || r || p ||
   nonce(12) || ChaCha20-Poly1305(key, bundle, aad = everything before the ciphertext)`, with
   `key = scrypt(passphrase, salt, N=2^17, r=8, p=1)` (~128 MiB memory, ~0.3 s to unlock). Loading
-  accepts only 14 <= log2_n <= 20, 1 <= r <= 16, 1 <= p <= 4. PKCS#8 `ENCRYPTED PRIVATE KEY`
+  accepts only 14 <= log2_n <= 18, 1 <= r <= 8, 1 <= p <= 2 (at most 256 MiB), so a crafted key file cannot exhaust memory. PKCS#8 `ENCRYPTED PRIVATE KEY`
   (PBES2, only 2048 PBKDF2 rounds in the `cryptography` API) is neither written nor accepted.
 - Only `cryptography` primitives (X448, ML-KEM-1024, Ed448, ML-DSA-87, ChaCha20-Poly1305) and
   `hashlib.shake_256` are used; no home-made primitives, only the composition above.
@@ -134,7 +134,8 @@ len (4, big-endian) || message || random padding`; the flag is 0 (unsigned) or 1
   and it needs a pre-shared key as long as the message. Everything here rests on standard
   assumptions (X448 / ML-KEM-1024 / Ed448 / ML-DSA-87 / SHAKE-256 / ChaCha20-Poly1305) that
   could fail; the hybrid design means one of the two KEM assumptions failing alone is not
-  enough to read a message, and both signature assumptions must fail to forge one.
+  enough to read a message (confidentiality, in the random-oracle model for SHAKE-256),
+  and both signature assumptions must fail to forge one.
 - This composition is a custom hybrid, not a standardized one (not RFC 9180 HPKE, not
   a NIST-approved hybrid mode). It has not been audited; the primitives are standard.
 - Probabilistic: the same message encrypts differently every time.
@@ -155,10 +156,21 @@ len (4, big-endian) || message || random padding`; the flag is 0 (unsigned) or 1
 - No forward secrecy for the recipient key: whoever obtains the private key (both halves
   of the bundle) can decrypt all past messages. The ephemeral X448 key and the
   encapsulation randomness protect only against a later compromise of the sender.
-- The signature is inside the ciphertext: a recipient can prove nothing to a third party
-  beyond showing the plaintext and the ciphertext it came from (the signature is bound to
-  the ciphertext and the recipient fingerprint, so it is not a transferable
-  non-repudiation token for a different recipient).
+- Signatures are not deniable. The recipient can show a third party the message, the KEM
+  ciphertexts, its own public-key fingerprint and the signatures; anyone with the
+  sender's public key can verify them. So a signed message is proof of authorship of
+  that ciphertext. What the binding prevents is re-using the signature for a different
+  ciphertext or recipient.
+- No replay protection: an identical ciphertext can be delivered again and decrypts
+  (and verifies) again. Put a timestamp or message ID inside the message if freshness
+  matters.
+- Randomness: the ephemeral X448 key and the ML-KEM encapsulation both come from the
+  system RNG. If its state is ever duplicated (a cloned VM snapshot, a broken fork), two
+  messages can share a key and nonce. Hybridisation does not help against that.
+- `keygen --force` replaces the two files one after the other; a crash in between can
+  leave a new private file next to the old public file (the printed fingerprint shows it).
+- Passphrases are Unicode-normalised (NFKC) before use, so the same typed passphrase
+  works on every OS.
 - Not steganographic: uniform word choice is statistically distinguishable from natural
   English, and the ephemeral key is not Elligator-encoded, so the text is recognisable as
   random-looking data to a determined observer. It only looks like prose.
