@@ -1,0 +1,260 @@
+"""Run:  .venv/bin/python -m unittest -v test_system"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+
+import crypto_engine as ce
+import linguistic_codec as lc
+from main import main as cli
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _keys(tmp):
+    priv, pub = os.path.join(tmp, "private.pem"), os.path.join(tmp, "public.pem")
+    ce.generate_keypair(priv, pub)
+    return ce.load_private_key(priv), ce.load_public_key(pub)
+
+
+def _seal(pub, s):
+    return lc.encode(ce.encrypt(pub, s.encode("utf-8")))
+
+
+def _open(priv, text):
+    return ce.decrypt(priv, lc.decode(text)).decode("utf-8")
+
+
+def _swap_word(text, n):
+    """Replace the n-th category word by its neighbour in the same category (valid text, different bits)."""
+    a, b = [m.span() for m in re.finditer(r"[A-Za-z]+", text) if m.group().lower() in lc._WORD2CAT][n]
+    cat, i = lc._WORD2CAT[text[a:b].lower()]
+    return text[:a] + lc._CATS[cat][i ^ 1] + text[b:]
+
+
+class RequiredProperties(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.priv, cls.pub = _keys(cls._tmp.name)
+        cls.outputs = [_seal(cls.pub, "apple") for _ in range(5)]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_1_five_outputs_differ_and_vary_in_length(self):
+        self.assertEqual(len(set(self.outputs)), 5)
+        words = [len(re.findall(r"[A-Za-z]+", o)) for o in self.outputs]
+        self.assertGreater(len(set(words)), 1, words)  # P(all equal) ~ 1e-7
+
+    def test_2_all_five_decrypt_to_apple(self):
+        for o in self.outputs:
+            self.assertEqual(_open(self.priv, o), "apple")
+
+    def test_3_changing_any_single_word_fails(self):
+        text = self.outputs[0]
+        spans = [m.span() for m in re.finditer(r"[A-Za-z]+", text)]
+        checked = 0
+        for a, b in spans:
+            w = text[a:b].lower()
+            if w not in lc._WORD2CAT:  # function word
+                continue
+            cat, i = lc._WORD2CAT[w]
+            repl = lc._CATS[cat][(i + 1) % len(lc._CATS[cat])]
+            bad = text[:a] + repl + text[b:]
+            with self.assertRaises((lc.CodecError, ce.CryptoError), msg=bad):
+                _open(self.priv, bad)
+            checked += 1
+        self.assertGreater(checked, 20)
+
+    def test_3b_authentication_failure_is_reported(self):
+        blob = bytearray(ce.encrypt(self.pub, b"apple"))
+        blob[40] ^= 1
+        with self.assertRaises(ce.DecryptionError):
+            ce.decrypt(self.priv, bytes(blob))
+        # one same-category word swap in the middle: valid text, must fail auth
+        with self.assertRaises(ce.DecryptionError):
+            ce.decrypt(self.priv, lc.decode(_swap_word(self.outputs[1], 5)))
+
+    def test_3c_function_words_and_punctuation_are_authenticated(self):
+        text = self.outputs[0]
+        spans = [m.span() for m in re.finditer(r"[A-Za-z]+|[,.!?]", text)]
+        words, puncts = sorted(lc._LITERALS), sorted(lc._PUNCT)
+        checked = 0
+        for a, b in spans:
+            tok = text[a:b].lower()
+            if tok in lc._LITERALS:
+                alts = [w for w in words if w != tok]
+            elif tok in lc._PUNCT:
+                alts = [c for c in puncts if c != tok]
+            else:
+                continue
+            for alt in alts + [""]:
+                with self.assertRaises((lc.CodecError, ce.DecryptionError), msg=(tok, alt)):
+                    _open(self.priv, text[:a] + alt + text[b:])
+                checked += 1
+        self.assertGreater(checked, 50)
+
+
+class MoreChecks(unittest.TestCase):
+    def test_wrong_private_key(self):
+        with tempfile.TemporaryDirectory() as t1, tempfile.TemporaryDirectory() as t2:
+            _, pub = _keys(t1)
+            other, _ = _keys(t2)
+            with self.assertRaises(ce.DecryptionError):
+                _open(other, _seal(pub, "secret"))
+
+    def test_universal_input(self):
+        samples = ["", "apple", "hello, world!", "Ünïcödé — naïve café", "🍎🔐 emoji 😀",
+                   "line1\nline2\ttab", "日本語のテキスト", "x" * 500, '{"json": [1, 2, null]}']
+        with tempfile.TemporaryDirectory() as t:
+            priv, pub = _keys(t)
+            for s in samples:
+                self.assertEqual(_open(priv, _seal(pub, s)), s)
+
+    def test_padding_hides_length(self):
+        with tempfile.TemporaryDirectory() as t:
+            _, pub = _keys(t)
+            sizes = {len(ce.encrypt(pub, b"hi", 32, 96)) for _ in range(60)}
+            self.assertGreater(len(sizes), 10)
+            self.assertTrue(all(32 + 16 + ce.padme(32) <= s <= 32 + 16 + ce.padme(96) for s in sizes))
+
+    def test_codec_roundtrip_all_small_lengths(self):
+        for n in range(0, 150):
+            d = os.urandom(n)
+            self.assertEqual(lc.decode(lc.encode(d)), d)
+
+    def test_codec_edge_bytes(self):
+        for d in (b"\x00" * 40, b"\xff" * 40, b"\x00", b"\xff"):
+            self.assertEqual(lc.decode(lc.encode(d)), d)
+
+    def test_codec_rejects_garbage(self):
+        good = lc.encode(os.urandom(30))
+        zero = "The %s %s %s." % (lc._CATS["NOUN"][0], lc._CATS["IV"][0], lc._CATS["ADV"][0])
+        for bad in ["", "hello world", "123", good[:-1], good + " " + zero,  # extra sentence of zero bits
+                    good.replace(".", "", 1), zero]:
+            with self.assertRaises(lc.CodecError, msg=bad):
+                lc.decode(bad)
+
+    def test_codec_ignores_case_and_whitespace(self):
+        d = os.urandom(20)
+        t = lc.encode(d)
+        self.assertEqual(lc.decode(t.upper().replace(" ", "\n  ")), d)
+
+    def test_every_template_decodes(self):
+        seen = set()
+        for _ in range(400):
+            d = os.urandom(8)
+            t = lc.encode(d)
+            seen.update(lc._BY_SKEL[tuple(lc._classify(x.lower()) for x in re.findall(r"[A-Za-z]+|[,.!?]", s))][1]
+                        for s in re.findall(r"[^.!?]+[.!?]", t))
+            self.assertEqual(lc.decode(t), d)
+        self.assertGreater(len(seen), 4)
+
+
+class EngineProperties(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.priv, cls.pub = _keys(cls._tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_ephemeral_key_tampering_fails_including_bit_255(self):
+        blob = ce.encrypt(self.pub, b"apple")
+        for bit in range(256):  # bit 255 is ignored by X25519 itself, so only AAD/salt binding stops it
+            bad = bytearray(blob)
+            bad[bit // 8] ^= 1 << (bit % 8)
+            with self.assertRaises(ce.DecryptionError, msg=bit):
+                ce.decrypt(self.priv, bytes(bad))
+
+    def test_ephemeral_bit_255_is_random_and_both_values_decrypt(self):
+        blobs = [ce.encrypt(self.pub, b"m") for _ in range(64)]
+        self.assertEqual({b[31] >> 7 for b in blobs}, {0, 1})  # P(fail) = 2**-63
+        for b in blobs:
+            self.assertEqual(ce.decrypt(self.priv, b), b"m")
+
+    def test_low_order_recipient_key(self):
+        for hx in ("00" * 32, "01" + "00" * 31,
+                   "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"):
+            with self.assertRaises(ce.CryptoError):
+                ce.encrypt(X25519PublicKey.from_public_bytes(bytes.fromhex(hx)), b"x")
+
+    def test_small_messages_have_identical_size_distribution(self):
+        lo, hi = ce.DEFAULT_MIN_LEN, ce.DEFAULT_MAX_LEN
+        # exhaustive over the random choice R: same sizes for every message with need <= min_len
+        for r in range(hi - lo + 1):
+            with mock.patch.object(ce.secrets, "randbelow", lambda n, r=r: r):
+                sizes = {len(ce.encrypt(self.pub, b"x" * k)) for k in (0, 1, lo - 4)}
+            self.assertEqual(sizes, {32 + 16 + ce.padme(lo + r)}, r)
+        # and the real sampler stays inside [padme(min), padme(max)]
+        for k in (1, lo - 4):
+            sizes = [len(ce.encrypt(self.pub, b"x" * k)) - 48 for _ in range(300)]
+            self.assertTrue(ce.padme(lo) <= min(sizes) and max(sizes) <= ce.padme(hi), (k, min(sizes), max(sizes)))
+
+    def test_long_messages_size_is_padme_of_need(self):
+        for k in (93, 200, 1000, 5000):
+            sizes = {len(ce.encrypt(self.pub, b"x" * k)) for _ in range(20)}
+            self.assertEqual(sizes, {48 + ce.padme(4 + k)}, k)
+
+    def test_frozen_regression_vector(self):
+        """Changes to KDF info, salt, AAD, padding or wire format change this ciphertext."""
+        eph = X25519PrivateKey.from_private_bytes(bytes(range(32)))
+        rcpt = X25519PrivateKey.from_private_bytes(bytes(range(32, 64)))
+        with mock.patch.object(X25519PrivateKey, "generate", staticmethod(lambda: eph)), \
+                mock.patch.object(ce.secrets, "randbits", lambda k: 1), \
+                mock.patch.object(ce.secrets, "randbelow", lambda n: 7), \
+                mock.patch.object(ce.os, "urandom", lambda n: bytes(range(n))):
+            blob = ce.encrypt(rcpt.public_key(), b"frozen vector", 32, 96)
+        self.assertEqual(blob.hex(), FROZEN)
+        self.assertEqual(ce.decrypt(rcpt, blob), b"frozen vector")
+
+
+FROZEN = (  # independently recomputed with raw HKDF + ChaCha20Poly1305
+    "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e213828df2771fe9e2bd329be9f532fd33ef4a5241fc940"
+    "f24c3a580bb91e753fecb58482653f8aec8028042abd7732454cb1c52ada7b03d524f47290")
+
+
+class CLI(unittest.TestCase):
+    def run_cli(self, *args, stdin=None):
+        return subprocess.run([sys.executable, os.path.join(HERE, "main.py"), *args],
+                              input=stdin if stdin is not None else "", capture_output=True, text=True, encoding="utf-8", cwd=HERE)
+
+    def test_end_to_end_and_errors(self):
+        with tempfile.TemporaryDirectory() as t, tempfile.TemporaryDirectory() as t2:
+            pub, priv = os.path.join(t, "public.pem"), os.path.join(t, "private.pem")
+            self.assertEqual(self.run_cli("keygen", "--out-dir", t).returncode, 0)
+            self.assertEqual(oct(os.stat(priv).st_mode & 0o777), "0o600")
+            self.assertNotEqual(self.run_cli("keygen", "--out-dir", t).returncode, 0)  # no silent overwrite
+
+            enc = self.run_cli("encrypt", "--pub", pub, "apple 🍎")
+            self.assertEqual(enc.returncode, 0, enc.stderr)
+            dec = self.run_cli("decrypt", "--priv", priv, stdin=enc.stdout)
+            self.assertEqual(dec.stdout, "apple 🍎")
+
+            bad = self.run_cli("decrypt", "--priv", priv, stdin=_swap_word(enc.stdout, 5))
+            self.assertEqual(bad.returncode, 1)
+            self.assertTrue(bad.stderr.startswith("error:"))
+            self.assertIn("authentication failed", bad.stderr)
+            self.assertNotIn("Traceback", bad.stderr)
+
+            self.run_cli("keygen", "--out-dir", t2)
+            wrong = self.run_cli("decrypt", "--priv", os.path.join(t2, "private.pem"), stdin=enc.stdout)
+            self.assertEqual(wrong.returncode, 1)
+            self.assertIn("authentication failed", wrong.stderr)
+
+            missing = self.run_cli("decrypt", "--priv", "/nonexistent.pem", "x")
+            self.assertEqual(missing.returncode, 1)
+            self.assertNotIn("Traceback", missing.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
