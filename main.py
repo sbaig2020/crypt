@@ -51,7 +51,7 @@ def cmd_decrypt(a):
     try:
         blob = decode(_read_input(a, MAX_TEXT))
     except CodecError as e:
-        raise ce.CryptoError(f"ciphertext text is malformed: {e}") from e
+        raise ce.CryptoError(f"ciphertext text is malformed or was altered: {e}") from e
     try:
         text = ce.decrypt(priv, blob).decode("utf-8")
     except UnicodeDecodeError:
@@ -71,8 +71,9 @@ def build_parser():
     k.set_defaults(fn=cmd_keygen)
 
     def io(sp):
-        sp.add_argument("text", nargs="?", help="input text (default: stdin)")
-        sp.add_argument("-f", "--file", help="read input from a UTF-8 file, byte-exact")
+        g = sp.add_mutually_exclusive_group()
+        g.add_argument("text", nargs="?", help="input text (default: stdin)")
+        g.add_argument("-f", "--file", help="read input from a UTF-8 file, byte-exact")
 
     e = sub.add_parser("encrypt", help="encrypt text to English sentences")
     e.add_argument("--pub", default="public.pem")

@@ -39,12 +39,23 @@ Wire format: `ephemeral_public_key (32) || ChaCha20-Poly1305(len(4) || message |
   would be a fingerprint). It is authenticated like every other byte.
 - Padding: `need = 4 + len(message)`, `R = min_len + randbelow(max_len - min_len + 1)`,
   padded size = `padme(max(need, R))` (Padme, Nikitin et al., PETS 2019).
-- Codec: the ciphertext bits plus a single `1` end marker (then zeros to the end of
-  the last sentence) are poured into grammar-template slots. Each slot is a word from
-  a power-of-two list (4 to 8 bits per word); template choice is random and
-  cosmetic. There is no length header, so the first words carry no constant pattern.
-  The decoder takes the last `1` as the marker and rejects any text with a
-  different number of sentences than the encoder would emit.
+- Codec: the stream is `data || check`, where `check` is the first bits of
+  `SHAKE-256("linguistic-codec-v2" || data)`. It is poured into grammar-template slots
+  until at least `8n + 32` bits are placed, so the slack after the data is between 32
+  and 32 + (capacity of the last sentence) bits. Each slot is a word from a
+  power-of-two list (4 to 8 bits per word); template choice is random and cosmetic.
+  There is no length header, so the first words carry no constant pattern, and the
+  slack is pseudorandom, so the last words carry no frequency fingerprint (the earlier
+  `1`-then-zeros padding made index-0 words such as "river" and "ancient" heavily
+  over-represented at the end of every message).
+  The decoder tries each byte count `n'` whose slack lies in that range and accepts
+  the unique one whose tail equals the hash prefix. No match is rejected; several
+  matches are rejected as ambiguous, and the encoder redraws templates until its own
+  text decodes uniquely (probability about 2^-32 per wrong candidate). Appended or
+  dropped sentences and any changed slack word are rejected. Overhead is the 32 check
+  bits (about 6 words) plus up to one sentence of slack.
+  The check uses no key: an observer who knows the scheme can recompute it. It removes
+  the frequency fingerprint and detects accidents, but it is not steganography.
 
 ## Security properties and limits
 
@@ -54,8 +65,12 @@ Wire format: `ephemeral_public_key (32) || ChaCha20-Poly1305(len(4) || message |
   `min_len < 4 + len <= max_len` the distribution depends on the length (the size
   is never below its Padme bucket). Messages with `4 + len > max_len` leak exactly
   their Padme bucket (overhead up to about 12%), i.e. their length to within ~12%.
-- Tamper-evident: any change to the ciphertext (including the ephemeral key, the
-  function words and the punctuation) is rejected by the codec or by authentication.
+- Tamper-evident: any change to a word or punctuation mark (content words, function
+  words, the ephemeral key) is rejected. Usually the codec's keyless 32-bit check
+  fires first; an attacker who recomputes that check (it is public) is still
+  stopped by the AEAD authentication, which is the actual security guarantee. Changes
+  to case and whitespace, and re-rendering the bits with a different (random)
+  template choice, decode to the same bytes by design (see below).
 - No sender authentication: ECIES only authenticates "someone with the public key".
   Anyone who has your public key can create valid messages to you. Add signatures if
   you need to know who wrote a message.

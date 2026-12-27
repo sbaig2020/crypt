@@ -236,6 +236,18 @@ class PaddingDistribution(unittest.TestCase):
             self.assertLessEqual(p, L * 1.125 + 1 if L > 8 else L + 1)  # <= ~12% overhead
             prev = p
 
+    def test_padme_matches_published_definition(self):
+        # Nikitin et al., PETS 2019, Algorithm 1 (independent reference + known values)
+        def ref(L):
+            E = L.bit_length() - 1
+            S = E.bit_length()  # floor(log2 E) + 1
+            mask = (1 << max(E - S, 0)) - 1
+            return (L + mask) & ~mask
+        for L, want in {9: 10, 100: 104, 1000: 1024, 1025: 1088, 65537: 67584}.items():
+            self.assertEqual(ce.padme(L), want, L)
+        for L in range(2, 70000):
+            self.assertEqual(ce.padme(L), ref(L), L)
+
     def test_small_message_distribution(self):
         h = self._hist(b"x" * 10)
         exp = self._expected()

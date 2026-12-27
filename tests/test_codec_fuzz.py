@@ -1,4 +1,4 @@
-import os, random, re, sys, unittest, collections
+import os, random, re, secrets, sys, unittest, collections
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import linguistic_codec as lc
@@ -8,7 +8,8 @@ SEED = int(os.environ.get("FUZZ_SEED", "1234"))
 
 
 def reference_ok(text, data):
-    """Independent canonicality check: text must be a valid, minimal rendering of data."""
+    """Independent canonicality check: text must be a valid rendering of data with the minimal sentence count."""
+    import hashlib
     toks = [t.lower() for t in lc._TOKEN.findall(text)]
     sents, cur = [], []
     for t in toks:
@@ -16,23 +17,19 @@ def reference_ok(text, data):
         if t in ".!?":
             sents.append(cur); cur = []
     assert not cur
-    n = len(data)
-    nbits = 8 * n + 1
-    bits = (format(int.from_bytes(data, "big"), f"0{8 * n}b") if n else "") + "1" + "0" * lc._MAXCAP
-    pos = 0
-    for i, s in enumerate(sents):
-        if pos >= nbits:
-            return False  # extra sentence beyond needed data
-        els, _ = lc._BY_SKEL[tuple(lc._classify(x) for x in s)]
+    bits, cap_last = "", 0
+    for s in sents:
+        els, cap_last = lc._BY_SKEL[tuple(lc._classify(x) for x in s)]
         for (kind, val), tok in zip(els, s):
-            if kind == "lit":
-                assert tok == val
-            else:
-                k = lc._BITS[val]
-                if lc._CATS[val][int(bits[pos:pos + k], 2)] != tok:
-                    return False
-                pos += k
-    return pos >= nbits
+            if kind == "slot":
+                bits += format(lc._WORD2CAT[tok][1], f"0{lc._BITS[val]}b")
+    n, T = len(data), len(bits)
+    slack = T - 8 * n
+    if not (lc.CHECK_BITS <= slack < lc.CHECK_BITS + cap_last):
+        return False  # wrong number of sentences
+    h = hashlib.shake_256(b"linguistic-codec-v2" + data).digest(slack // 8 + 1)
+    hb = "".join(format(x, "08b") for x in h)
+    return bits == (format(int.from_bytes(data, "big"), f"0{8 * n}b") if n else "") + hb[:slack]
 
 
 def try_decode(text):
@@ -261,52 +258,109 @@ class Unicode(unittest.TestCase):
                 decode(bad)
 
 
+def _sentences(t):
+    return [x.strip() for x in re.findall(r"[^.!?]*[.!?]", t)]
+
+
+def _chi2_p(counts):
+    """Chi-square p-value vs uniform (Wilson-Hilferty approximation, stdlib only)."""
+    import math
+    tot, k = sum(counts), len(counts)
+    stat = sum((c - tot / k) ** 2 / (tot / k) for c in counts)
+    d = k - 1
+    z = ((stat / d) ** (1 / 3) - (1 - 2 / (9 * d))) / math.sqrt(2 / (9 * d))
+    return 0.5 * math.erfc(z / math.sqrt(2)), stat
+
+
+def uniformity_pvalues(enc, n=3000, size=64):
+    """Per-category chi-square p-values of word-index frequencies over n encodings of random inputs."""
+    cnt = {c: collections.Counter() for c in lc._CATS}
+    for _ in range(n):
+        for t in lc._TOKEN.findall(enc(os.urandom(size))):
+            if t.lower() in lc._WORD2CAT:
+                c, i = lc._WORD2CAT[t.lower()]
+                cnt[c][i] += 1
+    return {c: _chi2_p([cnt[c][i] for i in range(len(lc._CATS[c]))]) for c in cnt}
+
+
 class Slack(unittest.TestCase):
-    def test_slack_boundaries(self):
+    def test_appended_or_dropped_sentence_rejected(self):
         r = random.Random(SEED)
         for _ in range(300):
             b = r.randbytes(r.randint(0, 30))
             t = encode(b)
-            sents = re.findall(r"[^.!?]*[.!?]", t)
-            # appending any extra sentence must be rejected
+            sents = _sentences(t)
             for tpl in lc._TEMPLATES:
-                toks = []
-                for kind, val in tpl:
-                    toks.append(val if kind == "lit" else lc._CATS[val][0])
-                extra = lc._render(toks)
+                extra = lc._render([val if kind == "lit" else lc._CATS[val][0] for kind, val in tpl])
                 self.assertIsNone(try_decode(t + " " + extra), t + " " + extra)
-            # dropping the last sentence loses the end marker: either rejected, or (marker found earlier,
-            # byte aligned) a different canonical message -- never the original data
-            if len(sents) > 1:
-                short = " ".join(s.strip() for s in sents[:-1])
-                out = try_decode(short)
-                if out is not None:
-                    self.assertNotEqual(out, b)
-                    self.assertTrue(reference_ok(short, out))
+            if len(sents) > 1:  # check is 2^-32 per candidate: a shorter text never decodes to b
+                self.assertIsNone(try_decode(" ".join(sents[:-1])))
+        # a text that is only the last sentence
+        self.assertIsNone(try_decode(_sentences(encode(b"abc"))[-1]))
 
-    def test_nonzero_slack_rejected(self):
-        # flip a slack bit: replace last slot word of last sentence w/ word index with low bit set
+    def test_any_slack_word_change_rejected(self):
+        # every category word of the last sentence (which holds the slack) swapped for any other: always rejected
         r = random.Random(SEED)
-        done = 0
-        for _ in range(3000):
+        for _ in range(100):
             b = r.randbytes(r.randint(0, 20))
-            t = encode(b)
-            toks = [x.lower() for x in lc._TOKEN.findall(t)]
-            # all words in the last sentence; try changing each to any other word of same category
-            last_start = max(i for i, x in enumerate(toks[:-1]) if x in ".!?") + 1 if any(x in ".!?" for x in toks[:-1]) else 0
-            for i in range(last_start, len(toks)):
+            toks = [x.lower() for x in lc._TOKEN.findall(encode(b))]
+            last = max((i for i, x in enumerate(toks[:-1]) if x in ".!?"), default=-1) + 1
+            for i in range(last, len(toks)):
                 if toks[i] in lc._WORD2CAT:
                     cat, idx = lc._WORD2CAT[toks[i]]
-                    for alt in r.sample(lc._CATS[cat], min(5, len(lc._CATS[cat]))):
-                        if alt == toks[i]:
-                            continue
-                        m = toks[:i] + [alt] + toks[i + 1:]
-                        s = " ".join(m)
-                        out = try_decode(s)
-                        if out is not None:
-                            self.assertTrue(reference_ok(s, out), (s, out))
-                            done += 1
-        print("accepted-after-last-word-mutation (valid, verified):", done)
+                    for alt in lc._CATS[cat][:: max(1, len(lc._CATS[cat]) // 16)]:
+                        if alt != toks[i]:
+                            self.assertIsNone(try_decode(" ".join(toks[:i] + [alt] + toks[i + 1:])))
+
+    def test_word_frequency_uniformity(self):
+        for cat, (p, stat) in uniformity_pvalues(encode).items():
+            self.assertGreater(p, 1e-4, (cat, stat))
+
+    def test_uniformity_test_catches_old_design(self):
+        # guard: the same statistic must fail on the zero-slack marker codec (kept as a stripped reference)
+        def old_encode(data):
+            n = len(data)
+            nbits = 8 * n + 1
+            bits = (format(int.from_bytes(data, "big"), f"0{8 * n}b") if n else "") + "1" + "0" * lc._MAXCAP
+            pos, out = 0, []
+            while pos < nbits:
+                toks = []
+                for kind, val in secrets.choice(lc._TEMPLATES):
+                    if kind == "lit":
+                        toks.append(val)
+                        continue
+                    k = lc._BITS[val]
+                    toks.append(lc._CATS[val][int(bits[pos:pos + k], 2)])
+                    pos += k
+                out.append(lc._render(toks))
+            return " ".join(out)
+        res = uniformity_pvalues(old_encode, n=3000)
+        self.assertTrue(any(p < 1e-4 for p, _ in res.values()), res)
+
+    def test_ambiguity_path(self):
+        # check forced to all zeros and 8 bits: the all-zero-index text has several passing candidates
+        zero_tag = lambda data, nbits: "0" * nbits
+        with mock.patch.object(lc, "CHECK_BITS", 8), mock.patch.object(lc, "_tag", zero_tag):
+            tpl = max(lc._TEMPLATES, key=lambda t: sum(lc._BITS[v] for k, v in t if k == "slot"))
+            text = lc._render([val if kind == "lit" else lc._CATS[val][0] for kind, val in tpl])
+            with self.assertRaisesRegex(CodecError, "ambiguous"):
+                decode(text)
+
+    def test_encoder_redraws_on_collision(self):
+        # tiny check: collisions are common, encode must retry until decode is unique and exact
+        calls = []
+        real = lc._passing
+        def spy(bits, cap):
+            r = real(bits, cap)
+            calls.append(len(r))
+            return r
+        with mock.patch.object(lc, "CHECK_BITS", 2), mock.patch.object(lc, "_passing", spy):
+            r = random.Random(SEED)
+            for _ in range(400):
+                b = r.randbytes(r.randint(0, 6))
+                self.assertEqual(decode(encode(b)), b)
+        self.assertTrue(any(c > 1 for c in calls), "collision path never exercised")
+        self.assertEqual(calls[-1], 1)
 
 
 class WordLists(unittest.TestCase):

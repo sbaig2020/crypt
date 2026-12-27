@@ -51,7 +51,7 @@ def _write_new(path, data, mode):
         with os.fdopen(fd, "wb") as f:
             os.fchmod(fd, mode)  # the umask may have cleared bits; done before any key byte is written
             f.write(data)
-    except OSError:
+    except BaseException:  # incl. KeyboardInterrupt: never leave a truncated key file
         os.unlink(path)
         raise
 
@@ -76,16 +76,25 @@ def generate_keypair(priv_path: str, pub_path: str, overwrite: bool = False) -> 
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
     )
     try:
-        if overwrite:
-            for p in (priv_path, pub_path):
-                if os.path.lexists(p):
-                    os.unlink(p)
-        _write_new(priv_path, priv_pem, 0o600)
-        try:
-            _write_new(pub_path, pub_pem, 0o644)
-        except OSError:
-            os.unlink(priv_path)  # no orphan private key
-            raise
+        if not overwrite:  # O_EXCL: fails if a name appeared since the check
+            _write_new(priv_path, priv_pem, 0o600)
+            try:
+                _write_new(pub_path, pub_pem, 0o644)
+            except BaseException:
+                os.unlink(priv_path)  # no orphan private key
+                raise
+        else:  # temp files + rename: a failed write never destroys the old keypair
+            tag = secrets.token_hex(6)
+            tmp_priv, tmp_pub = f"{priv_path}.tmp-{tag}", f"{pub_path}.tmp-{tag}"
+            try:
+                _write_new(tmp_priv, priv_pem, 0o600)
+                _write_new(tmp_pub, pub_pem, 0o644)
+                os.replace(tmp_priv, priv_path)  # replaces a symlink itself, never its target
+                os.replace(tmp_pub, pub_path)
+            finally:
+                for t in (tmp_priv, tmp_pub):
+                    if os.path.lexists(t):
+                        os.unlink(t)
     except OSError as e:
         raise CryptoError(f"cannot write key files: {e.strerror or e}") from e
 

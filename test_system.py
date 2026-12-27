@@ -78,9 +78,11 @@ class RequiredProperties(unittest.TestCase):
         blob[40] ^= 1
         with self.assertRaises(ce.DecryptionError):
             ce.decrypt(self.priv, bytes(blob))
-        # one same-category word swap in the middle: valid text, must fail auth
+        # a same-category word swap breaks the codec check; a re-encoded flipped blob reaches (and fails) auth
+        with self.assertRaises(lc.CodecError):
+            lc.decode(_swap_word(self.outputs[1], 5))
         with self.assertRaises(ce.DecryptionError):
-            ce.decrypt(self.priv, lc.decode(_swap_word(self.outputs[1], 5)))
+            ce.decrypt(self.priv, lc.decode(lc.encode(bytes(blob))))
 
     def test_3c_function_words_and_punctuation_are_authenticated(self):
         text = self.outputs[0]
@@ -121,7 +123,7 @@ class MoreChecks(unittest.TestCase):
     def test_padding_hides_length(self):
         with tempfile.TemporaryDirectory() as t:
             _, pub = _keys(t)
-            sizes = {len(ce.encrypt(pub, b"hi", 32, 96)) for _ in range(60)}
+            sizes = {len(ce.encrypt(pub, b"hi", 32, 96)) for _ in range(300)}
             self.assertGreater(len(sizes), 10)
             self.assertTrue(all(32 + 16 + ce.padme(32) <= s <= 32 + 16 + ce.padme(96) for s in sizes))
 
@@ -137,7 +139,7 @@ class MoreChecks(unittest.TestCase):
     def test_codec_rejects_garbage(self):
         good = lc.encode(os.urandom(30))
         zero = "The %s %s %s." % (lc._CATS["NOUN"][0], lc._CATS["IV"][0], lc._CATS["ADV"][0])
-        for bad in ["", "hello world", "123", good[:-1], good + " " + zero,  # extra sentence of zero bits
+        for bad in ["", "hello world", "123", good[:-1], good + " " + zero,  # extra sentence
                     good.replace(".", "", 1), zero]:
             with self.assertRaises(lc.CodecError, msg=bad):
                 lc.decode(bad)
@@ -223,6 +225,39 @@ FROZEN = (  # independently recomputed with raw HKDF + ChaCha20Poly1305
     "f24c3a580bb91e753fecb58482653f8aec8028042abd7732454cb1c52ada7b03d524f47290")
 
 
+class ReviewRegressions(unittest.TestCase):
+    def test_force_failure_keeps_old_keypair(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as t:
+            priv, pub = os.path.join(t, "private.pem"), os.path.join(t, "public.pem")
+            ce.generate_keypair(priv, pub)
+            old = open(priv, "rb").read(), open(pub, "rb").read()
+            real = ce._write_new
+
+            def fail_pub(path, data, mode):
+                if ".pem.tmp-" in path and path.startswith(pub):
+                    raise OSError(28, "No space left on device")
+                return real(path, data, mode)
+            with mock.patch.object(ce, "_write_new", fail_pub):
+                with self.assertRaises(ce.CryptoError):
+                    ce.generate_keypair(priv, pub, overwrite=True)
+            self.assertEqual((open(priv, "rb").read(), open(pub, "rb").read()), old)
+            self.assertEqual(sorted(os.listdir(t)), ["private.pem", "public.pem"])  # no temp files
+            ce.generate_keypair(priv, pub, overwrite=True)
+            self.assertNotEqual(open(priv, "rb").read(), old[0])
+            self.assertEqual(oct(os.stat(priv).st_mode & 0o777), "0o600")
+
+    def test_bom_is_ignored(self):
+        d = os.urandom(10)
+        self.assertEqual(lc.decode("\ufeff" + lc.encode(d)), d)
+
+    def test_file_and_text_are_exclusive(self):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "main.py"), "encrypt", "-f", "x", "y"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not allowed with", r.stderr)
+
+
 class CLI(unittest.TestCase):
     def run_cli(self, *args, stdin=None):
         return subprocess.run([sys.executable, os.path.join(HERE, "main.py"), *args],
@@ -240,7 +275,9 @@ class CLI(unittest.TestCase):
             dec = self.run_cli("decrypt", "--priv", priv, stdin=enc.stdout)
             self.assertEqual(dec.stdout, "apple 🍎")
 
-            bad = self.run_cli("decrypt", "--priv", priv, stdin=_swap_word(enc.stdout, 5))
+            blob = bytearray(lc.decode(enc.stdout))
+            blob[40] ^= 1
+            bad = self.run_cli("decrypt", "--priv", priv, stdin=lc.encode(bytes(blob)))
             self.assertEqual(bad.returncode, 1)
             self.assertTrue(bad.stderr.startswith("error:"))
             self.assertIn("authentication failed", bad.stderr)
