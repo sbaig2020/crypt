@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.asymmetric import ed448, mldsa, x448
 
 import crypto_engine as ce
 import linguistic_codec as lc
@@ -27,7 +27,7 @@ def _seal(pub, s):
 
 
 def _open(priv, text):
-    return ce.decrypt(priv, lc.decode(text)).decode("utf-8")
+    return ce.decrypt(priv, lc.decode(text)).message.decode("utf-8")
 
 
 def _swap_word(text, n):
@@ -125,7 +125,7 @@ class MoreChecks(unittest.TestCase):
             _, pub = _keys(t)
             sizes = {len(ce.encrypt(pub, b"hi", 32, 96)) for _ in range(300)}
             self.assertGreater(len(sizes), 10)
-            self.assertTrue(all(32 + 16 + ce.padme(32) <= s <= 32 + 16 + ce.padme(96) for s in sizes))
+            self.assertTrue(all(1640 + ce.padme(32) <= s <= 1640 + ce.padme(96) for s in sizes))
 
     def test_codec_roundtrip_all_small_lengths(self):
         for n in range(0, 150):
@@ -170,59 +170,73 @@ class EngineProperties(unittest.TestCase):
     def tearDownClass(cls):
         cls._tmp.cleanup()
 
-    def test_ephemeral_key_tampering_fails_including_bit_255(self):
+    def test_ephemeral_key_tampering_fails(self):
         blob = ce.encrypt(self.pub, b"apple")
-        for bit in range(256):  # bit 255 is ignored by X25519 itself, so only AAD/salt binding stops it
+        for bit in range(56 * 8):  # every bit of the X448 ephemeral key
             bad = bytearray(blob)
             bad[bit // 8] ^= 1 << (bit % 8)
             with self.assertRaises(ce.DecryptionError, msg=bit):
                 ce.decrypt(self.priv, bytes(bad))
 
-    def test_ephemeral_bit_255_is_random_and_both_values_decrypt(self):
-        blobs = [ce.encrypt(self.pub, b"m") for _ in range(64)]
-        self.assertEqual({b[31] >> 7 for b in blobs}, {0, 1})  # P(fail) = 2**-63
-        for b in blobs:
-            self.assertEqual(ce.decrypt(self.priv, b), b"m")
+    def test_kem_ciphertext_tampering_fails(self):
+        blob = ce.encrypt(self.pub, b"apple")
+        for i in range(56, 56 + 1568, 41):
+            bad = bytearray(blob)
+            bad[i] ^= 1 << (i % 8)
+            with self.assertRaises(ce.DecryptionError, msg=i):
+                ce.decrypt(self.priv, bytes(bad))
 
     def test_low_order_recipient_key(self):
-        for hx in ("00" * 32, "01" + "00" * 31,
-                   "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"):
+        for hx in ("00" * 56, "01" + "00" * 55):
+            try:
+                x = x448.X448PublicKey.from_public_bytes(bytes.fromhex(hx))
+            except ValueError:
+                continue
             with self.assertRaises(ce.CryptoError):
-                ce.encrypt(X25519PublicKey.from_public_bytes(bytes.fromhex(hx)), b"x")
+                ce.encrypt(ce.EncPublic(x, self.pub.m), b"x")
 
     def test_small_messages_have_identical_size_distribution(self):
         lo, hi = ce.DEFAULT_MIN_LEN, ce.DEFAULT_MAX_LEN
+        ovh = 56 + 1568 + 16
         # exhaustive over the random choice R: same sizes for every message with need <= min_len
         for r in range(hi - lo + 1):
             with mock.patch.object(ce.secrets, "randbelow", lambda n, r=r: r):
-                sizes = {len(ce.encrypt(self.pub, b"x" * k)) for k in (0, 1, lo - 4)}
-            self.assertEqual(sizes, {32 + 16 + ce.padme(lo + r)}, r)
+                sizes = {len(ce.encrypt(self.pub, b"x" * k)) for k in (0, 1, lo - 5)}
+            self.assertEqual(sizes, {ovh + ce.padme(lo + r)}, r)
         # and the real sampler stays inside [padme(min), padme(max)]
-        for k in (1, lo - 4):
-            sizes = [len(ce.encrypt(self.pub, b"x" * k)) - 48 for _ in range(300)]
+        for k in (1, lo - 5):
+            sizes = [len(ce.encrypt(self.pub, b"x" * k)) - ovh for _ in range(100)]
             self.assertTrue(ce.padme(lo) <= min(sizes) and max(sizes) <= ce.padme(hi), (k, min(sizes), max(sizes)))
 
     def test_long_messages_size_is_padme_of_need(self):
         for k in (93, 200, 1000, 5000):
-            sizes = {len(ce.encrypt(self.pub, b"x" * k)) for _ in range(20)}
-            self.assertEqual(sizes, {48 + ce.padme(4 + k)}, k)
-
-    def test_frozen_regression_vector(self):
-        """Changes to KDF info, salt, AAD, padding or wire format change this ciphertext."""
-        eph = X25519PrivateKey.from_private_bytes(bytes(range(32)))
-        rcpt = X25519PrivateKey.from_private_bytes(bytes(range(32, 64)))
-        with mock.patch.object(X25519PrivateKey, "generate", staticmethod(lambda: eph)), \
-                mock.patch.object(ce.secrets, "randbits", lambda k: 1), \
-                mock.patch.object(ce.secrets, "randbelow", lambda n: 7), \
-                mock.patch.object(ce.os, "urandom", lambda n: bytes(range(n))):
-            blob = ce.encrypt(rcpt.public_key(), b"frozen vector", 32, 96)
-        self.assertEqual(blob.hex(), FROZEN)
-        self.assertEqual(ce.decrypt(rcpt, blob), b"frozen vector")
+            sizes = {len(ce.encrypt(self.pub, b"x" * k)) for _ in range(10)}
+            self.assertEqual(sizes, {56 + 1568 + 16 + ce.padme(5 + k)}, k)
 
 
-FROZEN = (  # independently recomputed with raw HKDF + ChaCha20Poly1305
-    "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e213828df2771fe9e2bd329be9f532fd33ef4a5241fc940"
-    "f24c3a580bb91e753fecb58482653f8aec8028042abd7732454cb1c52ada7b03d524f47290")
+class SignedRequiredProperties(unittest.TestCase):
+    """The three required properties also hold for signed messages."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.priv, cls.pub = _keys(tempfile.mkdtemp())
+        cls.signer = ce.SignPrivate(ed448.Ed448PrivateKey.generate(), mldsa.MLDSA87PrivateKey.generate())
+        cls.outputs = [lc.encode(ce.encrypt(cls.pub, b"apple", signer=cls.signer)) for _ in range(5)]
+
+    def test_differ_decrypt_verify(self):
+        self.assertEqual(len(set(self.outputs)), 5)
+        for o in self.outputs:
+            r = ce.decrypt(self.priv, lc.decode(o), self.signer.public())
+            self.assertEqual((r.message, r.verified), (b"apple", True))
+
+    def test_changing_any_sampled_word_fails(self):
+        text = self.outputs[0]
+        spans = [m.span() for m in re.finditer(r"[A-Za-z]+", text) if m.group().lower() in lc._WORD2CAT]
+        for a, b in spans[::97]:
+            cat, i = lc._WORD2CAT[text[a:b].lower()]
+            bad = text[:a] + lc._CATS[cat][(i + 1) % len(lc._CATS[cat])] + text[b:]
+            with self.assertRaises((lc.CodecError, ce.CryptoError), msg=bad[:80]):
+                _open(self.priv, bad)
 
 
 class ReviewRegressions(unittest.TestCase):

@@ -289,18 +289,27 @@ class Keys(Base):
         self.assertCleanError(run(["encrypt", "--pub", self.priv, "x"]))
         self.assertCleanError(run(["decrypt", "--priv", self.pub, "x"]))
 
-    def test_non_x25519_key(self):
-        try:
-            from cryptography.hazmat.primitives import serialization
-            from cryptography.hazmat.primitives.asymmetric import ed25519
-        except ImportError:
-            self.skipTest("no cryptography in this interpreter")
-        k = ed25519.Ed25519PrivateKey.generate()
-        p = os.path.join(self.tmp, "ed.pem")
+    def test_wrong_key_types(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519, rsa, x25519
+        for name, k in (("ed", ed25519.Ed25519PrivateKey.generate()), ("x25519", x25519.X25519PrivateKey.generate()),
+                        ("rsa", rsa.generate_private_key(65537, 2048))):
+            p = os.path.join(self.tmp, name + ".pem")
+            with open(p, "wb") as f:
+                f.write(k.public_key().public_bytes(serialization.Encoding.PEM,
+                                                    serialization.PublicFormat.SubjectPublicKeyInfo))
+            self.assertCleanError(run(["encrypt", "--pub", p, "x"]))
+            self.assertCleanError(run(["decrypt", "--priv", p, "x"]))
+
+    def test_one_block_key_rejected(self):
+        p = os.path.join(self.tmp, "half.pem")
+        with open(self.pub, "rb") as f:
+            first = f.read().split(b"-----END PUBLIC KEY-----\n")[0] + b"-----END PUBLIC KEY-----\n"
         with open(p, "wb") as f:
-            f.write(k.public_key().public_bytes(serialization.Encoding.PEM,
-                                                serialization.PublicFormat.SubjectPublicKeyInfo))
-        self.assertCleanError(run(["encrypt", "--pub", p, "x"]))
+            f.write(first)
+        r = run(["encrypt", "--pub", p, "x"])
+        self.assertCleanError(r)
+        self.assertIn(b"exactly 2", r.stderr)
 
     def test_unreadable_key(self):
         if os.geteuid() == 0:
@@ -321,6 +330,7 @@ class Keys(Base):
         r = run(["keygen", "--out-dir", d])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(d, "public.pem")))
+        self.assertIn(b"fingerprint: ", r.stdout)
 
     def test_keygen_nested_out_dir_created(self):
         d = os.path.join(self.tmp, "a", "b", "c")
@@ -369,6 +379,180 @@ class Keys(Base):
 
     def test_keygen_does_not_touch_project(self):
         self.assertFalse(os.path.exists(os.path.join(ROOT, "private.pem")))
+
+
+class Signing(Base):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        for n in ("s1", "s2"):
+            r = run(["keygen", "--out-dir", os.path.join(cls.tmp, n), "--sign"])
+            assert r.returncode == 0, r.stderr
+            setattr(cls, n + "_priv", os.path.join(cls.tmp, n, "sign_private.pem"))
+            setattr(cls, n + "_pub", os.path.join(cls.tmp, n, "sign_public.pem"))
+            setattr(cls, n + "_fp", re.search(rb"fingerprint: (.*)", r.stdout).group(1).decode())
+
+    def test_keygen_sign_files(self):
+        self.assertEqual(os.stat(self.s1_priv).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "s1", "private.pem")))
+        self.assertEqual(len(self.s1_fp.split()), 8)
+
+    def test_signed_roundtrip_verified(self):
+        ct = self.enc("signed apple", extra=["--sign-key", self.s1_priv])
+        r = run(["decrypt", "--priv", self.priv, "--verify", self.s1_pub], ct)
+        self.assertEqual((r.returncode, r.stdout), (0, b"signed apple"), r.stderr)
+        self.assertEqual(r.stderr.decode(), f"verified sender {self.s1_fp}\n")
+
+    def test_signed_without_verify_warns(self):
+        ct = self.enc("signed apple", extra=["--sign-key", self.s1_priv])
+        r = self.dec(ct)
+        self.assertEqual((r.returncode, r.stdout), (0, b"signed apple"))
+        self.assertEqual(r.stderr.decode(), f"warning: message claims signer {self.s1_fp}; signature NOT checked, sender unknown (use --verify)\n")
+
+    def test_unsigned_without_verify_is_silent(self):
+        r = self.dec(self.enc("plain"))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"plain", b""))
+
+    def test_wrong_verify_key(self):
+        ct = self.enc("x", extra=["--sign-key", self.s1_priv])
+        r = run(["decrypt", "--priv", self.priv, "--verify", self.s2_pub], ct)
+        self.assertCleanError(r)
+        self.assertIn(b"signature verification failed", r.stderr)
+        self.assertEqual(r.stdout, b"")
+
+    def test_unsigned_with_verify(self):
+        r = run(["decrypt", "--priv", self.priv, "--verify", self.s1_pub], self.enc("x"))
+        self.assertCleanError(r)
+        self.assertIn(b"message is not signed", r.stderr)
+        self.assertEqual(r.stdout, b"")
+
+    def test_sign_key_type_confusion(self):
+        for bad in (self.priv, self.pub, self.s1_pub):
+            self.assertCleanError(run(["encrypt", "--pub", self.pub, "--sign-key", bad, "x"]))
+        for bad in (self.s1_priv, self.priv, self.pub):
+            self.assertCleanError(run(["decrypt", "--priv", self.priv, "--verify", bad, "x"]))
+        self.assertCleanError(run(["encrypt", "--pub", self.s1_pub, "x"]))
+        self.assertCleanError(run(["decrypt", "--priv", self.s1_priv, "x"]))
+
+    def test_forwarding_via_cli_fails_verification(self):
+        other = os.path.join(self.tmp, "rcpt2")
+        run(["keygen", "--out-dir", other])
+        ct = self.enc("fwd", extra=["--sign-key", self.s1_priv])
+        self.assertEqual(self.dec(ct).stdout, b"fwd")
+        # re-encrypting the plaintext to B with the CLI creates a new, unsigned message
+        fwd = run(["encrypt", "--pub", os.path.join(other, "public.pem")], b"fwd").stdout
+        r = run(["decrypt", "--priv", os.path.join(other, "private.pem"), "--verify", self.s1_pub], fwd)
+        self.assertCleanError(r)
+
+    def test_signed_tamper_clean_error(self):
+        from linguistic_codec import decode, encode
+        ct = self.enc("x", extra=["--sign-key", self.s1_priv])
+        blob = bytearray(decode(ct.decode()))
+        blob[-3] ^= 1
+        self.assertCleanError(run(["decrypt", "--priv", self.priv, "--verify", self.s1_pub], encode(bytes(blob))))
+
+    def test_signed_large_input(self):
+        msg = "lorem \u00e9 " * 5000
+        ct = self.enc(msg, "file", extra=["--sign-key", self.s1_priv])
+        r = run(["decrypt", "--priv", self.priv, "--verify", self.s1_pub], ct)
+        self.assertEqual(r.stdout.decode(), msg)
+
+    def test_decrypt_verify_missing_file(self):
+        self.assertCleanError(run(["decrypt", "--priv", self.priv, "--verify", os.path.join(self.tmp, "nope"), "x"]))
+
+
+class PassphraseKeys(Base):
+    PW = "s3cret pass"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        env = {"LINGCRYPT_PASSPHRASE": cls.PW}
+        cls.pkd = os.path.join(cls.tmp, "pk")
+        assert run(["keygen", "--out-dir", cls.pkd, "--passphrase"], env=env).returncode == 0
+        assert run(["keygen", "--out-dir", cls.pkd, "--sign", "--passphrase"], env=env).returncode == 0
+        cls.ppub = os.path.join(cls.pkd, "public.pem")
+        cls.ppriv = os.path.join(cls.pkd, "private.pem")
+        cls.spriv = os.path.join(cls.pkd, "sign_private.pem")
+        cls.spub = os.path.join(cls.pkd, "sign_public.pem")
+
+    def test_key_files_are_encrypted(self):
+        for p in (self.ppriv, self.spriv):
+            data = open(p, "rb").read()
+            self.assertEqual(data.count(b"BEGIN LINGCRYPT ENCRYPTED PRIVATE KEY"), 1)
+            self.assertNotIn(b"BEGIN PRIVATE KEY", data)
+
+    def test_roundtrip_with_env_passphrase(self):
+        env = {"LINGCRYPT_PASSPHRASE": self.PW}
+        ct = run(["encrypt", "--pub", self.ppub, "--sign-key", self.spriv, "pp apple"], env=env)
+        self.assertEqual(ct.returncode, 0, ct.stderr)
+        r = run(["decrypt", "--priv", self.ppriv, "--verify", self.spub], ct.stdout, env)
+        self.assertEqual((r.returncode, r.stdout), (0, b"pp apple"), r.stderr)
+        self.assertTrue(r.stderr.startswith(b"verified sender "))
+
+    def test_wrong_passphrase(self):
+        env = {"LINGCRYPT_PASSPHRASE": "wrong"}
+        ct = self.enc("x")
+        for args, inp in ((["decrypt", "--priv", self.ppriv], ct),
+                          (["encrypt", "--pub", self.pub, "--sign-key", self.spriv, "x"], b"")):
+            r = run(args, inp, env)
+            self.assertCleanError(r)
+            self.assertIn(b"wrong passphrase", r.stderr)
+            self.assertNotIn(b"wrong\n", r.stderr.replace(b"wrong passphrase", b""))
+
+    def test_missing_passphrase_is_clean_error_not_hang(self):
+        env = {"LINGCRYPT_PASSPHRASE": ""}
+        for args in (["decrypt", "--priv", self.ppriv, "x"],
+                     ["encrypt", "--pub", self.pub, "--sign-key", self.spriv, "x"]):
+            r = run(args, env=env, timeout=30)
+            self.assertCleanError(r)
+            self.assertIn(b"passphrase", r.stderr)
+
+    def test_plain_key_ignores_env_passphrase(self):
+        ct = self.enc("x")
+        r = run(["decrypt", "--priv", self.priv], ct, {"LINGCRYPT_PASSPHRASE": "whatever"})
+        self.assertEqual((r.returncode, r.stdout), (0, b"x"))
+
+    def test_keygen_passphrase_without_terminal_or_env(self):
+        r = run(["keygen", "--out-dir", os.path.join(self.tmp, "nopw"), "--passphrase"],
+                env={"LINGCRYPT_PASSPHRASE": ""})
+        self.assertCleanError(r)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "nopw", "private.pem")))
+
+    def _in_process(self, argv, getpass_values, env=None):
+        err = io.StringIO()
+        out = io.TextIOWrapper(io.BytesIO())
+        fake_stdin = mock.Mock(isatty=lambda: True)
+        patched_env = {k: v for k, v in os.environ.items() if k != "LINGCRYPT_PASSPHRASE"}
+        patched_env.update(env or {})
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out), \
+                mock.patch.dict(os.environ, patched_env, clear=True), \
+                mock.patch.object(cli_main.sys, "stdin", fake_stdin), \
+                mock.patch.object(cli_main.getpass, "getpass", side_effect=list(getpass_values)) as gp:
+            rc = cli_main.main(argv)
+        return rc, err.getvalue(), gp.call_count
+
+    def test_keygen_prompts_twice_and_checks_match(self):
+        d = os.path.join(self.tmp, "prompted")
+        rc, err, calls = self._in_process(["keygen", "--out-dir", d, "--passphrase"], ["abc", "abc"])
+        self.assertEqual((rc, calls), (0, 2), err)
+        self.assertIn(b"LINGCRYPT ENCRYPTED PRIVATE KEY", open(os.path.join(d, "private.pem"), "rb").read())
+        d2 = os.path.join(self.tmp, "prompted2")
+        rc, err, calls = self._in_process(["keygen", "--out-dir", d2, "--passphrase"], ["abc", "abd"])
+        self.assertEqual(rc, 1)
+        self.assertIn("do not match", err)
+        self.assertFalse(os.path.exists(os.path.join(d2, "private.pem")))
+
+    def test_decrypt_prompts_when_encrypted_and_no_env(self):
+        env = {"LINGCRYPT_PASSPHRASE": self.PW}
+        ct = run(["encrypt", "--pub", self.ppub, "prompted"], env=env).stdout
+        p = os.path.join(self.tmp, "ct_prompt.txt")
+        open(p, "wb").write(ct)
+        rc, err, calls = self._in_process(["decrypt", "--priv", self.ppriv, "-f", p], [self.PW])
+        self.assertEqual((rc, calls), (0, 1), err)
+        rc, err, _ = self._in_process(["decrypt", "--priv", self.ppriv, "-f", p], ["nope"])
+        self.assertEqual(rc, 1)
+        self.assertIn("wrong passphrase", err)
 
 
 class Args(Base):
