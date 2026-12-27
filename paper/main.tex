@@ -1,0 +1,464 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\newcommand{\lp}{\mathsf{lp}}
+\newcommand{\shake}{\mathsf{SHAKE256}}
+\newcommand{\padme}{\mathsf{padme}}
+\newcommand{\ctx}{\mathit{ct}_X}
+\newcommand{\ctm}{\mathit{ct}_M}
+\newcommand{\pkx}{\mathit{pk}_X}
+\newcommand{\pkm}{\mathit{pk}_M}
+\newcommand{\ssx}{\mathit{ss}_X}
+\newcommand{\ssm}{\mathit{ss}_M}
+
+\title{Ciphertext as Prose: A Post-Quantum Hybrid Public-Key Encryption Tool\\
+with a Lossless English-Sentence Encoding\\[0.4em]
+\large Design, Implementation, Adversarial Testing and Measured Leakage}
+\author{M. Samee Baig\\ Independent Researcher}
+\date{Technical report, December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We describe \emph{lingcrypt}, a small open-source tool that encrypts arbitrary UTF-8
+data under a recipient's public key and renders the ciphertext as grammatical English
+sentences. Encryption is a hybrid of X448 and ML-KEM-1024 combined with SHAKE-256 over
+both shared secrets, both ciphertexts and both public keys, followed by
+ChaCha20-Poly1305. Optional hybrid Ed448 + ML-DSA-87 signatures are bound to the
+recipient and to the KEM ciphertexts, which prevents surreptitious forwarding. Message
+lengths are hidden by random-length Padm\'e padding. The text layer is a lossless
+codec that pours bits into power-of-two word lists through randomly chosen grammar
+templates. It needs no length header: termination is a 32-bit keyless hash check.
+All cryptography comes from one standard library and no new primitive is introduced.
+
+The paper is an engineering and measurement report, not a new cryptographic result.
+We state precisely what the construction does and does not provide. In particular,
+the output looks like prose to a human but is \emph{not} steganographic. We report
+three findings. (i) A natural zero-padding terminator for the codec leaves a severe word-frequency fingerprint (nouns alone: $\chi^2 = 133{,}869$ on 255 degrees of freedom); a hash-check
+terminator removes it (all six word categories uniform, $p \in [0.15, 0.93]$, over
+$5.3\times10^{7}$ words). (ii) For messages up to 27 bytes the ciphertext size is
+independent of the length, both by construction and empirically ($\chi^2$
+homogeneity $p = 0.51$ over $112{,}000$ samples); for lengths of 29--89 bytes it leaks
+1.2 of 4 possible bits. (iii) Adversarial testing (299 tests, including 46 attack
+tests that splice ciphertexts, assume either KEM is broken, and strip or forward
+signatures) found eight implementation defects during development, none in the
+cryptographic composition. The price is size: a one-word message becomes about 2{,}650
+words; asymptotically the text is 10.4 characters per plaintext byte.
+\end{abstract}
+
+\section{Introduction}
+
+Public-key encryption tools produce binary or base64 ciphertext that is fragile in
+transit and conspicuous to humans. This report describes a tool whose ciphertext is
+plain English sentences, for example:
+
+\begin{quote}\small\itshape
+The bottle purred randomly. Mysteriously, our compass dried the ripe blanket! Our deep
+clock threatened the cellar, and the lantern hovered hastily.
+\end{quote}
+
+The text survives case changes, re-wrapping and extra whitespace. It decodes losslessly
+to the binary ciphertext, which decrypts only with the recipient's private key. Three
+requirements shaped the design: the encryption must be probabilistic and should resist
+both classical and quantum attackers; any modification must be detected; and only
+standard primitives from a single well-maintained library may be used.
+
+\paragraph{Contributions.}
+\begin{itemize}
+\item A complete, tested composition of a hybrid X448 + ML-KEM-1024 KEM, a one-time
+  AEAD, recipient-bound hybrid signatures, Padm\'e length padding and a scrypt-wrapped
+  key format, with every design choice and limitation stated (Sections~\ref{sec:construction}--\ref{sec:analysis}).
+\item A lossless bytes-to-English codec without a length header, whose 32-bit hash
+  terminator removes the word-frequency fingerprint left by zero padding. We report the
+  fingerprint as a negative result (Section~\ref{sec:codec}, Section~\ref{sec:eval}).
+\item Measurements of length leakage (mutual information against a permutation baseline,
+  plus a $\chi^2$ homogeneity test), word statistics, throughput and size, and a
+  comparison with RSA-OAEP-3072 (Section~\ref{sec:eval}).
+\item An account of the adversarial testing process and the defects it found
+  (Section~\ref{sec:testing}).
+\end{itemize}
+
+\paragraph{Non-goals.} The construction is \emph{not} steganography. The vocabulary is 1{,}047 words (1{,}040 slot words chosen uniformly plus 7 function words), so the text is trivially distinguishable from natural
+English by statistics, and the X448 ephemeral key is not encoded to look uniform. Nor
+is it a new hybrid KEM: X-Wing~\cite{xwing}, hybrid key exchange in TLS~1.3~\cite{tlshybrid} and post-quantum OpenPGP~\cite{openpgppqc} already combine elliptic-curve and ML-KEM key exchange. OpenPGP even includes the same X448 + ML-KEM-1024 pairing. We present this system as a carefully documented engineering artifact
+and do not claim novelty for its cryptographic core.
+
+\section{Background and Related Work}
+
+\paragraph{Hybrid post-quantum encryption.} Shor's algorithm~\cite{shor} breaks
+elliptic-curve Diffie--Hellman on a large quantum computer. ML-KEM~\cite{fips203} is the
+NIST lattice KEM standard, but its assumption is young. A hybrid combines both so that the
+result is secure if \emph{either} component is. Giacon, Heuer and Poettering~\cite{ghp18}
+and Bindel et al.~\cite{bbfgs19} study when such combiners preserve IND-CCA security;
+hashing both shared secrets together with the component ciphertexts is the robust
+generic choice. X-Wing~\cite{xwing} specialises this for X25519 + ML-KEM-768 and shows
+that, thanks to properties of ML-KEM, the ML-KEM ciphertext and key can be left out of
+the hash; we include them anyway at negligible cost. HPKE~\cite{rfc9180} standardises
+KEM-DEM public-key encryption.
+
+\paragraph{Signing and encrypting.} Davis~\cite{davis01} showed that naive
+sign-then-encrypt allows a recipient to re-encrypt a signed message to a third party
+(\emph{surreptitious forwarding}). The fix is to sign the recipient's identity, and An,
+Dodis and Rabin~\cite{adr02} formalise joint signature and encryption. Cremers et
+al.~\cite{buff} define BUFF properties (exclusive ownership, message-bound signatures)
+that ML-DSA~\cite{fips204} is designed to support by hashing the public key into the signed digest.
+
+\paragraph{Length hiding.} Padm\'e~\cite{purbs} pads a length $L$ by keeping only the top
+$\lfloor\log_2\log_2 L\rfloor + 1$ bits of its mantissa. This leaks $O(\log\log L)$ bits
+with at most 12\% overhead.
+
+\paragraph{Text encodings and steganography.} Mimic functions~\cite{mimic} and
+NICETEXT~\cite{nicetext} turn bits into text with grammars and dictionaries, which is the
+same family as our codec. Provably secure steganography~\cite{hlva02,pkstego} requires that
+cover and stego text are computationally indistinguishable. Recent schemes achieve this for
+language-model distributions: Meteor~\cite{meteor} and Discop~\cite{discop}. Public-key
+steganography also needs ciphertexts that are uniform bit strings. Elligator~\cite{elligator}
+provides this for elliptic-curve points, and the Kemeleon encodings of G\"unther, Stebila and
+Veitch~\cite{obfkex} provide it for ML-KEM. Our codec deliberately stops short of all this.
+Section~\ref{sec:limits} discusses the gap.
+
+\section{Threat Model and Goals}
+\label{sec:goals}
+
+The adversary sees every ciphertext, can submit chosen ciphertexts to the recipient's
+decryption, and may have a large quantum computer in the future (``harvest now, decrypt
+later''). The adversary cannot read the recipient's private key file or corrupt the
+recipient's random number generator. Public keys are authenticated out of band by
+comparing 256-bit fingerprints; there is no PKI.
+
+\paragraph{Goals.}
+(G1) Confidentiality of the message: IND-CCA security of the hybrid KEM (in the random-oracle model for SHAKE-256) together with a one-time AEAD, argued, not proved, to hold as long as at least one of X448 and ML-KEM-1024 is secure.
+(G2) Integrity: any change to the encoded ciphertext is rejected. Changes of case and whitespace are ignored by design (G6).
+(G3) Optional sender authentication that survives a break of either Ed448 or ML-DSA-87,
+and cannot be transplanted to another ciphertext or recipient.
+(G4) Probabilistic output: the same message never gives the same text twice.
+(G5) Length hiding for short messages, and bounded leakage otherwise.
+(G6) A lossless text layer that tolerates case and whitespace changes.
+
+\paragraph{Explicit non-goals.} Undetectability of the fact that encryption is happening;
+forward secrecy for the recipient key; replay protection; deniability; side-channel
+resistance beyond that of the underlying library.
+
+\section{Construction}
+\label{sec:construction}
+
+All primitives come from the \texttt{cryptography} package~\cite{pyca} (OpenSSL backend)
+and Python's \texttt{hashlib}. We write $\lp(x)$ for a 4-byte big-endian length of $x$
+followed by $x$, and \textsf{SUITE} for the ASCII string
+\texttt{lingcrypt-v2/X448+MLKEM1024/SHAKE256/ChaCha20Poly1305}.
+
+\subsection{Keys}
+A recipient key is a pair $(\pkx, \pkm)$ of an X448~\cite{rfc7748} public key and an
+ML-KEM-1024~\cite{fips203} encapsulation key. A signing key is an Ed448~\cite{rfc8032} key
+paired with an ML-DSA-87~\cite{fips204} key. The fingerprint of a bundle is
+$\shake(\texttt{"lingcrypt-v2 fp"} \,\|\, \lp(k_1) \,\|\, \lp(k_2))$ truncated to 32 bytes.
+A key file holds exactly two PEM blocks of the right types; anything else is rejected.
+A passphrase-protected private file wraps the whole bundle with ChaCha20-Poly1305 under a
+key from scrypt~\cite{rfc7914} with $N=2^{17}, r=8, p=1$ (about 128\,MiB and roughly 0.25\,s per guess on a laptop). The header (salt, parameters, nonce) is the associated data. The loader accepts
+parameters only up to $N=2^{18}, r=8, p=2$, so a hostile key file cannot exhaust memory.
+We replaced the library's PKCS\#8 encryption because it uses PBKDF2 with only 2{,}048
+iterations.
+
+\subsection{Encryption}
+To encrypt $m$ to $(\pkx,\pkm)$:
+\begin{enumerate}
+\item Generate an ephemeral X448 key; $\ctx$ is its public key (56 bytes) and
+  $\ssx = \mathrm{X448}(\mathit{esk}, \pkx)$. Low-order points are rejected.
+\item $(\ssm, \ctm) \leftarrow \mathrm{ML\text{-}KEM.Encaps}(\pkm)$, with $|\ctm| = 1568$.
+\item $(k, n) \leftarrow \shake(\textsf{SUITE}\,\|\,\lp(\ssm)\,\|\,\lp(\ssx)\,\|\,\lp(\ctx)\,\|\,\lp(\pkx)\,\|\,\lp(\ctm)\,\|\,\lp(\pkm))$
+  squeezed to 44 bytes: a 32-byte key and a 12-byte nonce. The key is used once.
+\item Build the inner plaintext
+  $\mathit{flag} \,\|\, [\mathit{fp}_S \,\|\, \sigma_{\mathrm{Ed}} \,\|\, \sigma_{\mathrm{ML}}] \,\|\, |m|_{32} \,\|\, m \,\|\, \mathit{pad}$
+  (Section~\ref{sec:sig}, Section~\ref{sec:pad}).
+\item Output $\ctx \,\|\, \ctm \,\|\, \mathrm{ChaCha20\text{-}Poly1305}_k(n, \mathit{inner}, \mathit{ad} = \ctx\|\ctm)$.
+\end{enumerate}
+Decryption recomputes $(k,n)$ by decapsulation and exchange and opens the AEAD. ML-KEM's
+implicit rejection turns a modified $\ctm$ into an unrelated secret, so every malformed ciphertext of valid length ends in the same authentication failure.
+
+\subsection{Recipient-bound hybrid signatures}
+\label{sec:sig}
+If the sender signs, it computes
+$d = \textsf{SUITE} \,\|\, \lp(\mathit{fp}_R) \,\|\, \lp(\ctx) \,\|\, \lp(\ctm) \,\|\, \lp(m)$,
+where $\mathit{fp}_R$ is the recipient's fingerprint. It signs $d$ with Ed448 and with
+ML-DSA-87 (context string \texttt{lingcrypt-v2 sig}), and puts its own fingerprint and
+both signatures inside the encryption (flag $= 1$). The verifier supplies the expected
+signing key and requires both signatures to verify. When a verification key is supplied, plaintext is released only after both signatures verify. Without one, the plaintext is released together with a warning that the claimed signer fingerprint is unauthenticated.
+
+\subsection{Length padding}
+\label{sec:pad}
+Let $\mathit{need}$ be the inner size without padding. The encryptor draws $R$ uniformly
+from $[\mathit{min}, \mathit{max}]$ (default $[32, 96]$) and pads to
+$\padme(\max(\mathit{need}, R))$ with random bytes. When $\mathit{need} \le \mathit{min}$
+(messages of at most 27 bytes, unsigned), the padded size is $\padme(R)$, whose
+distribution does not depend on $m$.
+
+\subsection{The text codec}
+\label{sec:codec}
+\paragraph{Word lists and templates.} Six categories of words have power-of-two sizes:
+16 prepositions, 256 nouns, 256 transitive verbs, 128 intransitive verbs, 256 adjectives
+and 128 adverbs (4, 8, 8, 7, 8 and 7 bits per word). Eight sentence templates combine
+slots with fixed function words (\emph{the}, \emph{our}, \emph{every}, \emph{and},
+\emph{while}, \ldots). Each template has a distinct skeleton of function words and slot
+categories, so the decoder recovers the template from the surface text. The encoder picks
+templates at random; this choice carries no data.
+
+\paragraph{Termination without a header.} A length header would make the first words of
+every message nearly constant. Instead, the encoder writes the bit stream
+$x \,\|\, h$, where $h$ is a prefix of $\shake(\texttt{"linguistic-codec-v2"}\,\|\,x)$,
+and fills sentences until at least $8|x| + 32$ bits are placed. The slack $s = T - 8|x|$
+after the data, with $T$ the total slot capacity, therefore satisfies
+$32 \le s < 32 + c_{\mathrm{last}}$, where $c_{\mathrm{last}}$ is the capacity of the last sentence.
+The decoder tries every byte count $n'$ in that window and accepts the unique one whose
+tail matches the hash. If no candidate matches, or more than one does, decoding fails.
+The encoder decodes its own output and redraws templates when it is ambiguous; this
+happens with probability about $2^{-32}$ per wrong candidate. Hence
+$\mathrm{decode}(\mathrm{encode}(x)) = x$ for every $x$ by construction. The check uses
+no key: it detects accidents and removes the frequency fingerprint, while integrity
+against an adversary comes from the AEAD.
+
+\paragraph{Why not pad with zeros?} Our first version terminated the stream with a single
+1-bit followed by zeros. Index-0 words (``river'', ``ancient'', \ldots) then appeared at the
+end of every message. Section~\ref{sec:eval} quantifies the resulting fingerprint.
+
+\section{Security Analysis}
+\label{sec:analysis}
+
+We give arguments, not proofs. The composition has not been formally verified or
+independently audited.
+
+\paragraph{Confidentiality (G1).} Model SHAKE-256 as a random oracle. If ML-KEM-1024 is
+IND-CCA secure, $\ssm$ is pseudorandom given $\ctm$. Because $\ctm$ is in the hash and in
+the AEAD associated data, a decryption query on any modified ciphertext derives an
+independent key. The derived $(k,n)$ is then pseudorandom, which is the standard
+KEM-combiner argument~\cite{ghp18,bbfgs19}. If instead ML-KEM is broken but the gap
+Diffie--Hellman problem on Curve448 is hard, the hash input contains $\ssx$, $\ctx$ and
+$\pkx$. This is the DHKEM structure, which X-Wing relies on for its classical
+half~\cite{xwing}. Including $\ctm$ and $\pkm$ as well is a superset of what X-Wing
+hashes and does not weaken the argument. ChaCha20-Poly1305~\cite{rfc8439} with a single-use
+key and a derived nonce gives one-time IND-CPA and ciphertext integrity. Against a quantum
+adversary, X448 falls to Shor's algorithm~\cite{shor}; ML-KEM-1024 is NIST security category 5;
+and Grover's algorithm~\cite{grover} leaves about 128-bit security for the 256-bit
+symmetric key.
+
+\paragraph{Integrity (G2).} Every byte of the blob is either AEAD associated data or AEAD
+ciphertext, and the text layer is injective. Any edit that changes the decoded blob is rejected by the codec check or by the AEAD. Edits that leave the blob unchanged (case, whitespace) are accepted by design.
+
+\paragraph{Signatures (G3).} Forging requires breaking both Ed448 and ML-DSA-87. The
+signed data contains $\mathit{fp}_R$, $\ctx$ and $\ctm$. A recipient who re-encrypts a
+signed inner payload to someone else produces new KEM ciphertexts, so verification fails
+there; this defeats surreptitious forwarding~\cite{davis01}. Inside one ciphertext there
+is nothing to strip: both signatures are fixed-length fields under the AEAD, and
+verification requires both. The signatures are \emph{not deniable}: the recipient can show
+$(m, \ctx, \ctm, \mathit{fp}_R, \sigma)$ to anyone holding the sender's public key.
+
+\paragraph{Oracles.} All errors that reveal anything about the inner structure (unknown
+flag, bad length, unsigned when a signature was required, signature failure) happen only
+after the AEAD has succeeded. Since the public key is public, anyone can produce such a ciphertext, but its inner structure is then entirely chosen by that party. The errors therefore reveal nothing about any secret or about other ciphertexts.
+
+\paragraph{Randomness.} Hybridisation does not protect against a duplicated RNG state
+(for example a cloned virtual machine). Repeated $(\ssx,\ssm)$ would repeat $(k, n)$ and
+break ChaCha20-Poly1305. Hedging the KDF with extra per-message randomness would mitigate
+this; we leave it to future work.
+
+\section{Implementation and Adversarial Testing}
+\label{sec:testing}
+
+The implementation is about 900 lines of Python 3: the cryptographic engine, the codec
+and a command-line tool. The test suite has 299 tests in five groups: specification tests
+(24), cryptographic adversarial tests (97), command-line end-to-end tests (106), codec
+fuzzing (26) and post-quantum attack tests (46). The attack tests cover:
+splicing $\ctx$, $\ctm$, body and tag between ciphertexts and between recipients;
+recipient bundles with one correct and one wrong half; a simulated break of either KEM
+(the adversary is handed $\ssm$, or controls the ephemeral X448 key) while guessing the
+other secret; zeroed, swapped and cross-key signatures; forwarding; type confusion between
+key kinds; every single-byte flip of the wrapped key file; and checking that standard output
+stays empty whenever verification fails.
+
+Development used separate review and testing passes, each by an agent that had not
+written the code under test. Table~\ref{tab:defects} lists the defects they found. None
+was in the cryptographic composition itself; all were in the code around it, which
+matches common experience.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{p{0.32\linewidth}p{0.6\linewidth}}
+\toprule
+Defect & Effect and fix \\
+\midrule
+Padding resampled upward & Sizes not uniform for short messages; replaced by the Padm\'e rule of Section~\ref{sec:pad}. \\
+Length header in codec & First words nearly constant; replaced by hash-check termination. \\
+Zero-slack terminator & Strong frequency fingerprint at message end (Section~\ref{sec:eval}); hash check. \\
+Quadratic codec & $O(n^2)$ on large inputs; rewritten with bit strings. \\
+Key-writing races & Symlink following, TOCTOU, orphaned key on failure; \texttt{O\_EXCL|O\_NOFOLLOW}, atomic replace. \\
+Weak key encryption & PBKDF2 with 2{,}048 iterations; scrypt wrapper. \\
+Unhandled \texttt{MemoryError} & A crafted wrapped key crashed the loader; mapped to a clean error, parameters capped. \\
+Size cap on item count & A \texttt{memoryview} of 4-byte items bypassed the 1\,MiB cap; cap checked on bytes. \\
+\bottomrule
+\end{tabular}
+\caption{Defects found by review and adversarial testing during development.}
+\label{tab:defects}
+\end{table}
+
+\section{Evaluation}
+\label{sec:eval}
+
+Measurements ran on a cloud VM (\texttt{n2d-standard-8}: 8 vCPUs, AMD EPYC 7B13) with Python 3.10.12, \texttt{cryptography} 51.0.1 and OpenSSL 4.1.1; the environment is recorded with the results. Timings are medians. The evaluation
+script and raw JSON results are in the repository.
+
+\subsection{Size and throughput}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{rrrrrrr}
+\toprule
+Plaintext & Blob (B) & Words & Chars/byte & Encrypt & Encode & Decode \\
+\midrule
+0 B      & 1{,}688     & 2{,}625      & ---   & 0.6 ms & 2.8 ms   & 3.7 ms \\
+1 kB     & 2{,}664     & 4{,}167      & 26.8  & 0.6 ms & 4.3 ms   & 5.8 ms \\
+10 kB    & 11{,}880    & 18{,}459     & 12.0  & 0.7 ms & 19 ms    & 26 ms \\
+100 kB   & 101{,}992   & 158{,}557    & 10.3  & 0.6 ms & 143 ms   & 243 ms \\
+1 MiB    & 1{,}082{,}984 & 1{,}683{,}377 & 10.4 & 3.6 ms & 1.81 s & 2.54 s \\
+\midrule
+0 B, signed & 6{,}504  & 10{,}102     & ---   & 1.4 ms & 8.6 ms   & 11.7 ms \\
+1 MiB, signed & 1{,}082{,}984 & 1{,}683{,}350 & 10.4 & 11.5 ms & 1.54 s & 2.22 s \\
+\bottomrule
+\end{tabular}
+\caption{Ciphertext size and time per stage (one random sample per row for size;
+median of 2--5 runs for time). ``Decode'' is text to blob; decryption itself takes about 7\,ms or less.}
+\label{tab:scaling}
+\end{table}
+
+Table~\ref{tab:scaling} shows the cost of the post-quantum material. The fixed overhead
+is 1{,}640 bytes (56 + 1{,}568 + 16) plus the padded inner header, and a signature adds 4{,}773 bytes (signer fingerprint and both signatures).
+A one-word message therefore becomes about 2{,}600--2{,}750 words, or about 10{,}100 when signed.
+The text carries 5.15 bits per word on average (function words included), which is about
+10.4 characters per plaintext byte for large inputs. The codec dominates the run time and
+scales linearly: about 0.55\,MiB/s to encode and 0.39\,MiB/s to decode in pure Python.
+
+\paragraph{Comparison with RSA-OAEP-3072} (32-byte payload). Generating a hybrid encryption
+key takes 0.37\,ms, against 55\,ms for RSA-3072. Encryption takes 0.48\,ms against
+0.047\,ms. Decryption takes 0.30\,ms against 2.0\,ms. The ciphertext is 1{,}680 bytes against
+384 bytes. With signatures, encryption takes 1.11\,ms and decryption with verification 0.73\,ms.
+RSA-3072 offers about 128-bit classical security and none against a quantum adversary.
+
+\subsection{Length leakage}
+For each message length we encrypted 4{,}000 random messages and estimated the mutual
+information $I(L;S)$ between length $L$ (uniform over the tested lengths) and ciphertext
+size $S$ in bytes, and also size in words. Plug-in MI estimates are biased upward, so we
+compare each against a permutation null: length labels shuffled 20 times.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrrrr}
+\toprule
+Regime & Lengths & $I(L;S_{\mathrm{bytes}})$ & Null mean (max) & Max possible \\
+\midrule
+Short ($\mathit{need} \le 32$) & 0--27 (28) & 0.0021 & 0.0021 (0.0025) & 4.81 \\
+Mid ($32 < \mathit{need} \le 96$) & 29--89 (16) & 1.195 & 0.0019 (0.0022) & 4.00 \\
+All & 0--3{,}200 (52) & 1.377 & 0.0034 (0.0038) & 5.70 \\
+\bottomrule
+\end{tabular}
+\caption{Mutual information (bits) between message length and ciphertext size, 4{,}000
+samples per length.}
+\label{tab:mi}
+\end{table}
+
+In the short regime the size distribution is independent of the length by construction.
+The measured MI, 0.0021 bits, equals the permutation-null mean and the estimator's bias
+$(|L|-1)(|S|-1)/(2N\ln 2) \approx 0.0021$ bits. A $\chi^2$ test of homogeneity over the
+$28 \times 13$ table of lengths against sizes gives $\chi^2 = 322.6$ on 324 degrees of
+freedom ($p = 0.51$), so there is no evidence of leakage. The boundary is sharp. Our
+evaluation script first put length 28 ($\mathit{need} = 33$) in this group, and the
+MI rose to 0.0029 bits, above all 20 permutations. The reason is that a 28-byte message
+can never take the smallest size, 1{,}672 bytes. In the mid regime the padding hides only part of the
+length: 1.2 of 4 bits leak in bytes, and 0.55 bits through the word count. Above
+$\mathit{max}$, exactly the Padm\'e bucket leaks. Signed messages carry a 4{,}778-byte
+header, so Padm\'e works at 256-byte granularity there. All signed messages of up to
+86 bytes have the same size (6{,}504 bytes), but the $[32,96]$ range adds nothing for them.
+
+\subsection{Word statistics}
+We encoded 20{,}000 random messages ($5.3\times10^{7}$ words) and tested the uniformity of
+each word category with a $\chi^2$ test (Wilson--Hilferty~\cite{wh31} p-values).
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrrrr}
+\toprule
+Category (size) & $\chi^2$ zero-slack & $\chi^2$ hash check & dof & $p$ (hash check) \\
+\midrule
+Preposition (16) & 1{,}632 & 7.9 & 15 & 0.93 \\
+Noun (256) & 133{,}869 & 278.8 & 255 & 0.15 \\
+Transitive verb (256) & 40{,}559 & 255.6 & 255 & 0.48 \\
+Intransitive verb (128) & 14{,}101 & 111.0 & 127 & 0.84 \\
+Adjective (256) & 29{,}920 & 269.6 & 255 & 0.25 \\
+Adverb (128) & 11{,}476 & 136.8 & 127 & 0.26 \\
+\bottomrule
+\end{tabular}
+\caption{Word-frequency uniformity per category. The zero-slack column is the earlier
+terminator, measured on an earlier version with a smaller elliptic-curve-only ciphertext (20{,}000 messages of about 180 words, $3.6\times10^{6}$ words): every category rejects uniformity with $p \approx 0$. The hash-check column uses the current post-quantum ciphertexts (about 2{,}660 words per message), where end-of-message effects are diluted about $14\times$. The columns therefore differ in message length as well as terminator. The fingerprint is a per-message tail effect, so it is present at every length.}
+\label{tab:chi}
+\end{table}
+
+Table~\ref{tab:chi} is the main negative result. Padding the stream with zeros makes
+the index-0 word of each category heavily over-represented at the end of every message.
+This is a fingerprint that a single message can already reveal. Pseudorandom slack
+removes it. Message openings are also diverse: 17{,}210 distinct first three-word
+prefixes among 20{,}000 messages, the most frequent occurring 19 times.
+
+\subsection{Correctness under fuzzing}
+In 320{,}000 encode--decode round trips of random inputs (16 parallel seeds, 83\,s) there
+were no failures. We also applied 20{,}000 random mutations of 14 kinds (word deletion, swap and duplication, sentence swap, truncation, character deletion, punctuation changes) to encodings of random 0--40-byte inputs. About 93\% were rejected by the codec (18{,}606 in the recorded run; counts vary slightly between runs because template choice is random). In a replay of the test, almost all accepted mutants were no-ops whose text equalled the original (for example a swap of two identical words). The rest were case changes or character deletions that did not change the decoded bytes. No accepted mutant decoded to different bytes. In the full system, any text that does decode to a different blob fails AEAD authentication.
+
+\section{Limitations and Future Work}
+\label{sec:limits}
+
+\paragraph{Not steganography.} A 1{,}047-word vocabulary whose 1{,}040 slot words have uniform frequencies is
+easy to distinguish from natural English, and the sentences are grammatical but
+semantically odd. Real public-key steganography would need: (1) uniform encodings of
+both KEM ciphertexts, using Elligator 2~\cite{elligator}, whose map is specified for curve448 in RFC~9380~\cite{rfc9380}, and Kemeleon for
+ML-KEM~\cite{obfkex}; (2) sampling from a language model with a provably secure scheme
+such as Meteor~\cite{meteor} or Discop~\cite{discop}; (3) a proof that combines IND-CCA
+security of the hybrid with steganographic security. That is the natural next step. It
+needs encoding code outside today's standard libraries, which we excluded by design.
+
+\paragraph{Other limits.}
+\begin{itemize}
+\item The output is large; post-quantum ciphertexts and signatures dominate it.
+\item There is no forward secrecy for the recipient key and no replay protection.
+\item Signatures are not deniable.
+\item Python offers no constant-time guarantees for the code around the primitives, and
+  secrets are not zeroised.
+\item The composition is not standardised, not formally verified and not audited.
+\end{itemize}
+A machine-checked proof (for example in CryptoVerif or EasyCrypt) and a hedged KDF are
+concrete next steps.
+
+\section{Conclusion}
+Post-quantum hybrid public-key encryption can be packaged as a tool whose ciphertext is
+English prose, using only standard primitives and about 900 lines of code. The engineering
+details matter more than the core composition. A natural padding choice in the text layer
+leaked a strong fingerprint; the obvious key-encryption API was weak; and the defects that
+testing found sat in file handling and input validation, not in the cryptography. We
+hope the measurements and the explicit list of non-goals are useful to anyone building
+text-encoded or post-quantum encryption tools.
+
+\paragraph{Availability.} Code, tests, evaluation scripts and raw results:
+\url{https://github.com/sbaig2020/crypt}.
+
+\paragraph{Acknowledgments.} Parts of the implementation, testing and evaluation were
+carried out with the assistance of an AI coding assistant; all results were checked
+by running the code.
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\end{document}
